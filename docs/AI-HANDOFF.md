@@ -5,7 +5,7 @@
 ## Estado atual
 
 - Produção: `/home/ubuntu/fastlive`, branch `production`. Containers `fastlive-app-1`, `fastlive-livekit-1`, `fastlive-caddy-1` e `fastlive-duckdns-1` (com volumes HTTPS `fastlive_caddy_data` e `fastlive_caddy_config` preservados). Produção e teste estão alinhados nos recursos promovidos.
-- Teste: `/home/ubuntu/fastlive-staging`, branch `staging`. Container `fastlive-app-staging` (projeto `fastlive-staging`).
+- Teste: `/home/ubuntu/fastlive-staging`, branch `staging`. Container `fastlive-app-staging` (projeto `fastlive-staging`), configurado localmente em `.env.staging` com `MAX_VIEWERS=10` e `MAX_SCREENS=10` (apenas em teste).
 - Produção é acessada na raiz do domínio principal configurado no `.env` (`https://${DOMAIN}`); teste na raiz do subdomínio de teste (`https://${STAGING_DOMAIN}`).
 - Toda a identidade do projeto e da infraestrutura da VPS foi migrada para **FastLive**.
 
