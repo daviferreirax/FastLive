@@ -185,9 +185,10 @@ function hasAudio(participant) {
 // (adaptiveStream), e na grade cada um recebe uma versão menor: isso poupa o upload do servidor.
 
 let live = null;          // { room, role: 'host' | 'viewer', code, session }
-let hostSession = null;   // reserva do primeiro visitante, válida antes e durante a transmissão
-let hostHeartbeatTimer = null;
+let hostSession = null;   // sessão do anfitrião, criada apenas quando ele inicia a transmissão
 let pendingViewerSession = null;
+let startBusy = false;
+let initialCheckDone = false;
 const tiles = new Map();  // identity -> { identity, participant, el, video, label, audio, isLocal, hasVideo, videoAt }
 let focus = null;         // identity da tela em destaque; null = grade
 let picked = false;       // a pessoa escolheu a visualização (senão, escolhemos sozinhos)
@@ -546,57 +547,71 @@ function wireRoom(room) {
 
 // ---------- Entrada automática e anfitrião ----------
 
-function stopHostHeartbeat() {
-  if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
-  hostHeartbeatTimer = null;
-}
-
-function startHostHeartbeat(session) {
-  stopHostHeartbeat();
-  hostHeartbeatTimer = setInterval(async () => {
-    try {
-      await api('/api/heartbeat', { room: session.room, hostSecret: session.hostSecret });
-    } catch (err) {
-      if (err.status !== 403 || hostSession?.hostSecret !== session.hostSecret) return;
-      stopHostHeartbeat();
-      hostSession = null;
-      if (live?.role === 'host') {
-        const room = live.room;
-        live = null;
-        await room.disconnect().catch(() => {});
-        ended('Reserva encerrada', 'Abra o link novamente para entrar na sala.');
-      } else {
-        $('start-error').textContent = 'Sua reserva expirou. Atualize a página para entrar novamente.';
-        $('start-form').querySelector('button').disabled = true;
-      }
-    }
-  }, 20_000);
-}
-
 function watchLocalVideoEnded(video) {
   if (!video) return;
-  video.on('ended', () => {
-    if (video !== activeLocalVideo) return;
+  let handled = false;
+  const onEnded = () => {
+    if (handled || video !== activeLocalVideo) return;
+    handled = true;
     if (live?.role === 'host') stopStream();
     else if (sharing) stopSharing();
-  });
+  };
+  video.on('ended', onEnded);
+  if (video.mediaStreamTrack?.readyState === 'ended') queueMicrotask(onEnded);
 }
 
 async function startStream() {
+  if (startBusy || live) return;
   const btn = $('start-form').querySelector('button');
   $('start-error').textContent = '';
+  startBusy = true;
   btn.disabled = true;
-  const session = hostSession;
-  if (!session) {
+
+  const opts = { quality: $('quality-select').value, audio: $('audio').checked };
+  const { q, captureOptions } = buildCaptureConfig(opts.quality, opts.audio);
+  const room = new Room({ adaptiveStream: true, dynacast: true });
+  let tracks;
+  try {
+    tracks = await createScreenTracksWithWindowAudio(room.localParticipant, captureOptions);
+  } catch (err) {
+    console.error(err);
+    startBusy = false;
     btn.disabled = false;
-    $('start-error').textContent = 'Sua reserva não está mais ativa. Atualize a página para entrar novamente.';
+    $('start-error').textContent = err.name === 'NotAllowedError'
+      ? 'Você cancelou a escolha da tela.'
+      : 'Não foi possível iniciar a transmissão. Veja se o navegador permite compartilhar a tela.';
     return;
   }
 
-  const room = new Room({ adaptiveStream: true, dynacast: true });
+  let session;
+  try {
+    session = await api('/api/start', { name: $('name').value });
+  } catch (err) {
+    tracks.forEach(t => t.stop());
+    startBusy = false;
+    btn.disabled = false;
+    $('start-error').textContent = err.message || 'Não foi possível iniciar a transmissão.';
+    return;
+  }
+
+  if (session.role === 'viewer') {
+    tracks.forEach(t => t.stop());
+    startBusy = false;
+    btn.disabled = false;
+    showViewerJoin(session, 'Já existe uma transmissão no ar. Entre como convidado para assistir e, se quiser, compartilhar sua tela.');
+    return;
+  }
+  if (session.role !== 'host') {
+    tracks.forEach(t => t.stop());
+    startBusy = false;
+    btn.disabled = false;
+    $('start-error').textContent = 'O servidor não reconheceu o papel desta conexão.';
+    return;
+  }
+
+  hostSession = session;
   live = { room, role: 'host', code: session.room, session };
   wireRoom(room);
-  const opts = { quality: $('quality-select').value, audio: $('audio').checked };
   let video;
   try {
     await room.connect(livekitUrl(session.url), session.token, connectOptions(session));
@@ -604,24 +619,26 @@ async function startStream() {
       if (live?.room !== room) return;
       live = null;
       hostSession = null;
-      stopHostHeartbeat();
       api('/api/stop', { room: session.room, hostSecret: session.hostSecret }).catch(() => {});
       ended('Transmissão encerrada', 'A conexão com o servidor caiu.');
     });
     currentShareOpts = opts;
-    video = await publishScreen(room, opts);
+    video = await publishCapturedTracks(room, tracks, q, opts.audio);
   } catch (err) {
     console.error(err);
+    tracks.forEach(t => t.stop());
     live = null;
+    hostSession = null;
+    api('/api/stop', { room: session.room, hostSecret: session.hostSecret }).catch(() => {});
     await room.disconnect().catch(() => {});
     resetStage();
     show('home');
+    startBusy = false;
     btn.disabled = false;
-    $('start-error').textContent = err.name === 'NotAllowedError'
-      ? 'Você cancelou a escolha da tela.'
-      : 'Não foi possível iniciar a transmissão. Veja se o navegador permite compartilhar a tela.';
+    $('start-error').textContent = 'Não foi possível iniciar a transmissão. Veja se o navegador permite compartilhar a tela.';
     return;
   }
+  startBusy = false;
   btn.disabled = false;
 
   // O usuário clicou em "Parar de compartilhar" na barra do navegador.
@@ -662,7 +679,6 @@ async function stopStream(silent = false) {
   const { room, code, session } = live;
   live = null;
   hostSession = null;
-  stopHostHeartbeat();
   const res = await api('/api/stop', { room: code, hostSecret: session.hostSecret }).catch(() => null);
   await room.disconnect();
   if (silent) resetStage();
@@ -692,12 +708,47 @@ window.addEventListener('pagehide', () => {
 
 // ---------- Assistir ----------
 
-async function watch(session) {
+function showViewerJoin(session, description = '') {
+  pendingViewerSession = session;
+  $('join-error').textContent = '';
+  $('join-title').textContent = 'Entrar como convidado';
+  $('join-description').textContent = description || (session.hostLive
+    ? 'Já existe alguém na sala. Entre para assistir e, se quiser, compartilhar sua tela.'
+    : 'Alguém acabou de iniciar a transmissão. Você pode entrar e aguardar.');
+  const btn = $('join-form').querySelector('button');
+  btn.disabled = false;
+  btn.textContent = session.hostLive ? 'Assistir transmissão' : 'Entrar e aguardar';
+  show('join');
+}
+
+async function watch() {
+  if (live) return;
   const btn = $('join-form').querySelector('button');
   $('join-error').textContent = '';
   btn.disabled = true;
   try { localStorage.setItem('fastlive-name', $('name').value); } catch {}
 
+  let session;
+  try {
+    session = await api('/api/enter', { name: $('name').value });
+  } catch (err) {
+    btn.disabled = false;
+    $('join-error').textContent = err.message || 'Não foi possível entrar na sala.';
+    return;
+  }
+  if (session.role === 'idle') {
+    pendingViewerSession = null;
+    btn.disabled = false;
+    prepareHostHome();
+    return;
+  }
+  if (session.role !== 'viewer') {
+    btn.disabled = false;
+    $('join-error').textContent = 'O servidor não reconheceu o papel desta conexão.';
+    return;
+  }
+
+  pendingViewerSession = null;
   const room = new Room({ adaptiveStream: true, dynacast: true });
   // /api/enter já resolve o apelido público e devolve o código interno real.
   // /api/share e /api/unshare precisam desse mesmo código.
@@ -722,6 +773,7 @@ async function watch(session) {
   } catch (err) {
     console.error(err);
     live = null;
+    btn.disabled = false;
     ended('Não foi possível conectar', 'Verifique sua internet e abra o link de novo.');
     return;
   }
@@ -1381,28 +1433,46 @@ $('tiles').addEventListener('click', e => {
 // ---------- Início ----------
 
 function prepareHostHome() {
+  const btn = $('start-form').querySelector('button');
+  $('start-error').textContent = '';
+  btn.disabled = false;
   if (!window.isSecureContext) {
     $('start-error').textContent = 'Para compartilhar a tela, abra o FastLive pelo endereço com https:// (o seu domínio).';
-    $('start-form').querySelector('button').disabled = true;
+    btn.disabled = true;
   } else if (!navigator.mediaDevices?.getDisplayMedia) {
     $('start-error').textContent = 'Este navegador não consegue compartilhar a tela. Use Chrome, Edge ou Firefox no computador.';
-    $('start-form').querySelector('button').disabled = true;
+    btn.disabled = true;
   }
   if (isFirefox) {
     if (!$('start-error').textContent) $('start-error').textContent = 'No Firefox, o som vai por uma entrada de áudio: quando ele pedir o microfone, escolha "Monitor of …" (Linux) para enviar o som do computador.';
   }
   show('home');
-  if ($('start-form').querySelector('button').disabled && hostSession) {
-    const session = hostSession;
-    hostSession = null;
-    stopHostHeartbeat();
-    api('/api/stop', { room: session.room, hostSecret: session.hostSecret }).catch(() => {});
-  }
 }
 
 $('join-form').addEventListener('submit', e => {
   e.preventDefault();
-  if (pendingViewerSession) watch(pendingViewerSession);
+  if (pendingViewerSession && !live) watch();
+});
+
+async function refreshLobbyState() {
+  if (!initialCheckDone || live || startBusy) return;
+  const onHome = !$('view-home').hidden;
+  const onJoin = !$('view-join').hidden;
+  if (!onHome && !onJoin) return;
+  try {
+    const session = await api('/api/enter', { name: $('name').value });
+    if (live || startBusy) return;
+    if (session.role === 'viewer' && onHome) {
+      showViewerJoin(session);
+    } else if (session.role === 'idle' && onJoin) {
+      pendingViewerSession = null;
+      prepareHostHome();
+    }
+  } catch {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshLobbyState();
 });
 
 async function enterUnifiedLink() {
@@ -1410,25 +1480,24 @@ async function enterUnifiedLink() {
     $('name').value = localStorage.getItem('fastlive-name') || '';
   } catch {}
   $('join-title').textContent = 'Conectando ao FastLive';
-  $('join-description').textContent = 'Verificando se você será o anfitrião ou um convidado…';
+  $('join-description').textContent = 'Verificando se já existe alguém transmitindo…';
+  $('join-form').querySelector('button').disabled = true;
   show('join');
   try {
     const session = await api('/api/enter', { name: $('name').value });
-    if (session.role === 'host') {
-      hostSession = session;
-      startHostHeartbeat(session);
+    if (session.role === 'idle') {
       prepareHostHome();
       return;
     }
-    if (session.role !== 'viewer') throw new Error('O servidor não reconheceu o papel desta conexão.');
-    pendingViewerSession = session;
-    $('join-title').textContent = 'Entrar como convidado';
-    $('join-description').textContent = session.hostLive
-      ? 'Já existe alguém na sala. Entre para assistir e, se quiser, compartilhar sua tela.'
-      : 'O anfitrião chegou primeiro e está se preparando. Você pode entrar e aguardar a transmissão.';
-    $('join-form').querySelector('button').textContent = session.hostLive ? 'Assistir transmissão' : 'Entrar e aguardar';
+    if (session.role === 'viewer') {
+      showViewerJoin(session);
+      return;
+    }
+    throw new Error('O servidor não reconheceu o papel desta conexão.');
   } catch (err) {
     ended('Não foi possível entrar', err.message || 'Atualize a página e tente novamente.');
+  } finally {
+    initialCheckDone = true;
   }
 }
 

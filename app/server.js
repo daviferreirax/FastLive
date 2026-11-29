@@ -38,10 +38,14 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const HOST_ID = 'host';
 
-// Uma única reserva/sala por vez. O primeiro visitante recebe o papel de anfitrião.
-let current = null; // { room, hostSecret, lastHeartbeat, hostLeft }
-const HOST_RESERVATION_TTL_MS = 90_000;
+// Uma única sala ativa por vez. A sala só é criada quando alguém inicia a transmissão.
+let current = null; // { room, hostSecret, startedAt, hostLeft }
+const HOST_START_GRACE_MS = 15_000;
 let sessionQueue = Promise.resolve();
+
+function isStarting(session) {
+  return Boolean(session && !session.hostLeft && Date.now() - session.startedAt < HOST_START_GRACE_MS);
+}
 
 function serializeSession(operation) {
   const result = sessionQueue.then(operation);
@@ -81,20 +85,21 @@ async function isLive(room, ignoreHost = false) {
   }
 }
 
-// Encerra a sala se não houver mais anfitrião ativo/reservado nem ninguém transmitindo.
+// Encerra a sala se não houver mais anfitrião ativo/inicializando nem ninguém transmitindo.
 async function maybeCloseAbandonedRoom(room) {
   if (!current || current.room !== room) return false;
-  const reservationFresh = !current.hostLeft && (Date.now() - current.lastHeartbeat < HOST_RESERVATION_TTL_MS);
+  const starting = isStarting(current);
   let list;
   try {
     list = await rooms.listParticipants(room);
   } catch {
+    if (starting) return false;
     current = null;
     return true;
   }
   const hostPresent = !current.hostLeft && list.some(p => p.identity === HOST_ID);
   const anyBroadcaster = list.some(p => isBroadcaster(p, current.hostLeft));
-  if (hostPresent || reservationFresh || anyBroadcaster) return false;
+  if (hostPresent || starting || anyBroadcaster) return false;
   await rooms.deleteRoom(room).catch(() => {});
   current = null;
   return true;
@@ -157,7 +162,7 @@ function readBody(req) {
 async function createHostSession() {
   const room = newCode();
   await rooms.createRoom({ name: room, maxParticipants: MAX_VIEWERS + 1, emptyTimeout: 60, departureTimeout: 20 });
-  current = { room, hostSecret: crypto.randomBytes(16).toString('hex'), lastHeartbeat: Date.now(), hostLeft: false };
+  current = { room, hostSecret: crypto.randomBytes(16).toString('hex'), startedAt: Date.now(), hostLeft: false };
   const jwt = await token(room, HOST_ID, 'Anfitrião', { canPublish: true, canSubscribe: true, canPublishData: false });
   return { role: 'host', room, watchCode: STATIC_WATCH_SLUG || room, token: jwt, url: LIVEKIT_PUBLIC_URL, iceServers: await iceServers(), hostSecret: current.hostSecret, maxViewers: MAX_VIEWERS, maxScreens: MAX_SCREENS };
 }
@@ -175,33 +180,38 @@ async function createViewerSession(room, name, hostLive = true) {
   return { role: 'viewer', room, hostLive, token: jwt, url: LIVEKIT_PUBLIC_URL, iceServers: await iceServers(), identity, key: viewerKey(room, identity), maxViewers: MAX_VIEWERS, maxScreens: MAX_SCREENS };
 }
 
-// O servidor escolhe o papel atomicamente, inclusive quando várias pessoas abrem o link juntas.
+async function activeRoomSession(name) {
+  if (!current) return null;
+  const hostLive = await isLive(current.room, current.hostLeft);
+  const starting = isStarting(current);
+  if (hostLive || starting) return createViewerSession(current.room, name, hostLive);
+  await rooms.deleteRoom(current.room).catch(() => {});
+  current = null;
+  return null;
+}
+
+// Consulta se já existe transmissão no ar sem criar sala nem reservar vaga antecipadamente.
 async function enter(req, res) {
   const body = await readBody(req);
-  const session = await serializeSession(async () => {
-    if (current) {
-      const hostLive = await isLive(current.room, current.hostLeft);
-      const reservationFresh = !current.hostLeft && Date.now() - current.lastHeartbeat < HOST_RESERVATION_TTL_MS;
-      if (hostLive || reservationFresh) return createViewerSession(current.room, body.name, hostLive);
-      await rooms.deleteRoom(current.room).catch(() => {});
-      current = null;
-    }
-    return createHostSession();
-  });
+  const session = await serializeSession(async () => (
+    (await activeRoomSession(body.name)) || { role: 'idle', maxViewers: MAX_VIEWERS, maxScreens: MAX_SCREENS }
+  ));
   json(res, 200, session);
 }
 
-// Mantém a reserva enquanto a página do anfitrião estiver aberta, mesmo antes de transmitir.
-async function heartbeat(req, res) {
+// Cria a sala atomicamente quando alguém realmente inicia a transmissão (ou entra como convidado se outra pessoa acabou de iniciar).
+async function start(req, res) {
   const body = await readBody(req);
-  const result = await serializeSession(async () => {
-    if (!current || current.hostLeft || !current.hostSecret || body.room !== current.room || body.hostSecret !== current.hostSecret) {
-      return { status: 403, body: { error: 'A reserva de anfitrião expirou. Abra o link novamente.' } };
-    }
-    current.lastHeartbeat = Date.now();
-    return { status: 200, body: { ok: true } };
-  });
-  json(res, result.status, result.body);
+  const session = await serializeSession(async () => (
+    (await activeRoomSession(body.name)) || createHostSession()
+  ));
+  json(res, 200, session);
+}
+
+// Mantido para encerrar com segurança abas antigas ainda rodando o cliente anterior.
+async function heartbeat(req, res) {
+  await readBody(req).catch(() => {});
+  json(res, 403, { error: 'Sessão desatualizada. Atualize a página.' });
 }
 
 // POST /api/stop { room, hostSecret }
@@ -288,7 +298,7 @@ function serveFile(res, file) {
   });
 }
 
-const routes = { '/api/enter': enter, '/api/heartbeat': heartbeat, '/api/stop': stop, '/api/watch': watch, '/api/share': share, '/api/unshare': unshare };
+const routes = { '/api/enter': enter, '/api/start': start, '/api/heartbeat': heartbeat, '/api/stop': stop, '/api/watch': watch, '/api/share': share, '/api/unshare': unshare };
 
 // /rtc é a sinalização do LiveKit. O site repassa essas conexões para ele, assim
 // tudo funciona por uma porta só (útil atrás de Cloudflare Tunnel ou outro proxy).
@@ -337,14 +347,13 @@ server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => upstream.destroy());
 });
 
-// Quando o anfitrião já saiu (ou sua reserva expirou), verifica periodicamente
-// se ainda há alguém transmitindo; se o último transmissor cair sem chamar /api/unshare,
-// encerra a sala assim que o LiveKit o remover.
+// Quando a janela inicial de criação já passou (ou o anfitrião já saiu), verifica
+// periodicamente se ainda há alguém transmitindo; se o último transmissor cair sem
+// chamar /api/stop ou /api/unshare, encerra a sala assim que o LiveKit o remover.
 setInterval(() => {
   if (!current) return;
   const room = current.room;
-  const shouldCheck = current.hostLeft || (Date.now() - current.lastHeartbeat >= HOST_RESERVATION_TTL_MS);
-  if (!shouldCheck) return;
+  if (isStarting(current)) return;
   serializeSession(() => maybeCloseAbandonedRoom(room)).catch(err => console.error('Erro ao verificar sala ativa:', err));
 }, 5_000).unref();
 
