@@ -1,10 +1,10 @@
 # Estado para passagem entre IAs
 
-Última atualização: 2026-11-27.
+Última atualização: 2026-11-29.
 
 ## Estado atual
 
-- Produção: `/home/ubuntu/fastlive`, branch `production`. Containers `fastlive-app-1`, `fastlive-livekit-1`, `fastlive-caddy-1` e `fastlive-duckdns-1` (com volumes HTTPS `fastlive_caddy_data` e `fastlive_caddy_config` preservados), configurado localmente em `.env` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`. Produção e teste estão alinhados.
+- Produção: `/home/ubuntu/fastlive`, branch `production`. Containers `fastlive-app-1`, `fastlive-livekit-1`, `fastlive-caddy-1` e `fastlive-duckdns-1` (com volumes HTTPS `fastlive_caddy_data` e `fastlive_caddy_config` preservados), configurado localmente em `.env` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`. Produção e teste estão alinhados novamente.
 - Teste: `/home/ubuntu/fastlive-staging`, branch `staging`. Container `fastlive-app-staging` (projeto `fastlive-staging`), configurado localmente em `.env.staging` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`.
 - Produção é acessada na raiz do domínio principal configurado no `.env` (`https://${DOMAIN}`); teste na raiz do subdomínio de teste (`https://${STAGING_DOMAIN}`).
 - Toda a identidade do projeto e da infraestrutura da VPS foi migrada para **FastLive**.
@@ -12,7 +12,7 @@
 ## Comportamento implementado
 
 - Identidade visual e operacional **FastLive** nos ambientes de teste e produção (ícone SVG vetorial, cabeçalho estilizado, pastas `/home/ubuntu/fastlive` e `/home/ubuntu/fastlive-staging` e containers `fastlive-*`).
-- Primeiro visitante é anfitrião; próximos são convidados pelo mesmo endereço. A senha de transmissão foi removida.
+- Abrir a página não cria nem reserva sala antecipadamente (`/api/enter` retorna `role: 'idle'` quando não há transmissão no ar). A sala só é criada quando alguém clica em **Transmitir** e escolhe a tela (`POST /api/start`), com janela curta de 15 s de inicialização (`HOST_START_GRACE_MS`) e sem heartbeat infinito; assim, abas deixadas abertas não travam o site para os próximos visitantes. `/api/heartbeat` responde HTTP `403` para encerrar timers de abas antigas, e entrar como convidado revalida o estado atual no submit antes de conectar. A senha de transmissão foi removida.
 - Áudio desmarcado inicialmente; 1080p selecionado por padrão.
 - A captura solicita `windowAudio: 'window'` temporariamente quando se cria a captura de tela. Com navegador compatível, escolher uma janela permite ao navegador oferecer áudio do aplicativo. Compartilhar o monitor inteiro ainda pode incluir todo o áudio do Windows.
 - Overlay discreta no canto superior direito (`#stream-quality`) mostrando resolução e FPS reais da stream em foco (ex.: `1080p · 30 fps`), clicável (ou tecla `I`) para expandir estatísticas extras sob demanda (resolução exata, quadros, bitrate, codec, `Encoder`/`Decoder`, `Limite` de envio, perda, jitter e latência).
@@ -36,12 +36,13 @@
 - `production-before-root-link-2026-11-03`: produção antes de o link compartilhado passar a ser a raiz do domínio.
 - `production-before-player-enhancements-2026-11-26`: produção antes da promoção dos recursos do player, lista de participantes, troca de tela e continuidade de sala.
 - `production-before-h264-30fps-2026-11-26`: produção antes da promoção do codec `H.264`, trava em `30 fps`, `simulcast: false` e indicadores de aceleração/limite.
+- `production-before-on-demand-room-2026-11-29`: produção antes da criação de sala sob demanda (sem reserva/heartbeat ao apenas abrir a página).
 - `v1.0.0` e `v1.1.0`: tags do projeto upstream.
 
 ## Última promoção
 
-- Promovidos para produção em 2026-11-26 os ajustes de codificação e desempenho validados em teste: codec preferencial `H.264` (fallback `VP8`), `simulcast: false`, framerate travado em `30 fps`, ocultação automática do seletor manual em camada única e indicadores `Encoder`/`Decoder` + `Limite` nas estatísticas sob demanda (commits `cf44acc`, `8b06089`, `7621b06`, `7c95a41`, `b8dfd8c` em `staging`; `07f8058`, `6d8bb74`, `8976d1a`, `6363428` em `production`; tag de retorno `production-before-h264-30fps-2026-11-26`). Não havia salas LiveKit ativas no momento do deploy.
+- Promovida para produção em 2026-11-29 a criação da sala sob demanda validada em teste (sem reserva nem heartbeat infinito ao apenas abrir a página): `/api/enter` devolve `role: 'idle'` sem criar sala, `POST /api/start` cria a sala ao iniciar transmissão com janela inicial de 15 s (`HOST_START_GRACE_MS`), `/api/heartbeat` retorna `403` para encerrar abas antigas e o envio do formulário de convidado revalida o estado da sala (commit `16ba960` em `staging`; commit `107f516` em `production`; tag de retorno `production-before-on-demand-room-2026-11-29`). Não havia salas LiveKit ativas no momento do deploy.
 
 ## Próximo passo
 
-Repositório privado `git@github.com:daviferreirax/FastLive.git` configurado como `origin`. Produção e teste estão alinhados com commits e tags locais (sem `git push` para `origin`). Aguardar o próximo pedido do usuário; não publicar no remoto nem alterar produção sem pedido explícito.
+Repositório privado `git@github.com:daviferreirax/FastLive.git` configurado como `origin`. Produção e teste estão alinhados e sincronizados com `origin` (branches `production` e `staging` e tag `production-before-on-demand-room-2026-11-29`). Aguardar o próximo pedido do usuário; não publicar alterações nem alterar produção sem pedido explícito.
