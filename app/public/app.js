@@ -1,5 +1,5 @@
 // FastLive no navegador: transmitir ou assistir uma tela via LiveKit.
-const { Room, RoomEvent, Track, VideoPreset, AudioPresets, ConnectionQuality, VideoQuality } = LivekitClient;
+const { Room, RoomEvent, Track, AudioPresets, ConnectionQuality, VideoQuality } = LivekitClient;
 
 const $ = id => document.getElementById(id);
 const views = ['home', 'live', 'join', 'ended'];
@@ -8,7 +8,20 @@ function show(name) {
   $('live-badge').hidden = name !== 'live';
 }
 const isFirefox = /firefox/i.test(navigator.userAgent);
+const isIOS = /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const canCapture = window.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
+
+const STORAGE_NAME = 'fastlive-name';
+const STORAGE_VOLUME = 'fastlive-volume';
+const STORAGE_QUALITY = 'fastlive-quality';
+
+function readStorage(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writeStorage(key, value) {
+  try { localStorage.setItem(key, String(value)); } catch {}
+}
 
 // Por padrão o LiveKit fica no mesmo domínio do site (o Caddy encaminha /rtc).
 function livekitUrl(url) {
@@ -28,6 +41,13 @@ async function api(path, body) {
   return data;
 }
 
+async function fetchStatus() {
+  const res = await fetch('/api/status', { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Algo deu errado.'), { status: res.status });
+  return data;
+}
+
 function ended(title, text) {
   resetStage();
   $('ended-title').textContent = title;
@@ -38,19 +58,15 @@ function ended(title, text) {
 
 // ---------- Transmitir ----------
 
-// Qualidades que quem transmite pode escolher. O upload de quem hospeda o servidor é o limite:
-// com 5 espectadores, 720p usa ~15 Mbps e 1080p ~25 Mbps.
-// As camadas menores servem quem tem internet fraca.
+// Qualidades que quem transmite pode escolher (camada única a 30 fps para favorecer aceleração por hardware).
 const QUALITIES = {
   '720': {
     resolution: { width: 1280, height: 720, frameRate: 30 },
     encoding: { maxBitrate: 3_000_000, maxFramerate: 30 },
-    layers: [new VideoPreset(640, 360, 600_000, 30)],
   },
   '1080': {
     resolution: { width: 1920, height: 1080, frameRate: 30 },
     encoding: { maxBitrate: 5_000_000, maxFramerate: 30 },
-    layers: [new VideoPreset(640, 360, 600_000, 30), new VideoPreset(1280, 720, 2_500_000, 30)],
   },
 };
 const SCREEN_CAPTURE = {
@@ -161,7 +177,13 @@ async function replaceScreen(room, { quality = '1080', audio = false } = {}) {
   const newVideo = tracks.find(t => t.kind === Track.Kind.Video);
   activeLocalVideo = newVideo || null;
   await unpublishScreen(room);
-  return publishCapturedTracks(room, tracks, q, audio);
+  try {
+    return await publishCapturedTracks(room, tracks, q, audio);
+  } catch (err) {
+    activeLocalVideo = null;
+    err.lostPrevious = true;
+    throw err;
+  }
 }
 
 async function unpublishScreen(room) {
@@ -180,15 +202,15 @@ function hasAudio(participant) {
 }
 
 // ---------- Telas na sala ----------
-// Cada pessoa transmitindo vira um quadro. Com uma tela só, ela ocupa tudo; com várias,
-// dá para ver em grade ou escolher uma pelas abas. Quadros escondidos não recebem vídeo
-// (adaptiveStream), e na grade cada um recebe uma versão menor: isso poupa o upload do servidor.
 
 let live = null;          // { room, role: 'host' | 'viewer', code, session }
 let hostSession = null;   // sessão do anfitrião, criada apenas quando ele inicia a transmissão
-let pendingViewerSession = null;
 let startBusy = false;
+let joinBusy = false;
+let stopBusy = false;
 let initialCheckDone = false;
+let lobbyPollTimer = null;
+let wakeLock = null;
 const tiles = new Map();  // identity -> { identity, participant, el, video, label, audio, isLocal, hasVideo, videoAt }
 let focus = null;         // identity da tela em destaque; null = grade
 let picked = false;       // a pessoa escolheu a visualização (senão, escolhemos sozinhos)
@@ -196,6 +218,7 @@ let statusText = 'Conectando…';
 let sharing = false;      // quem assiste está transmitindo a própria tela
 let shareBusy = false;    // pedido de transmitir/parar em andamento
 const CONTROLS_HIDE_MS = 3000;
+const LOBBY_POLL_MS = 5000;
 const WATCH_QUALITY_DIMS = {
   '1080': { width: 1920, height: 1080 },
   '720': { width: 1280, height: 720 },
@@ -210,11 +233,44 @@ let lastPointerType = 'mouse';
 let watchQuality = 'auto';
 let statsOpen = false;
 let peopleOpen = false;
+let shortcutsOpen = false;
 let activeLocalVideo = null;
 let switchBusy = false;
 let currentShareOpts = { quality: '1080', audio: false };
 let shareDialogResolve = null;
 const lastUnpublishedAt = new Map();
+
+function preferredQuality() {
+  const saved = readStorage(STORAGE_QUALITY);
+  return QUALITIES[saved] ? saved : '1080';
+}
+
+function savePreferredQuality(quality) {
+  if (QUALITIES[quality]) writeStorage(STORAGE_QUALITY, quality);
+}
+
+function syncNameInputs(value) {
+  const clean = String(value || '');
+  if ($('name').value !== clean) $('name').value = clean;
+  if ($('host-name').value !== clean) $('host-name').value = clean;
+  writeStorage(STORAGE_NAME, clean);
+}
+
+async function syncWakeLock() {
+  if (!('wakeLock' in navigator)) return;
+  const shouldHold = Boolean(live && document.visibilityState === 'visible');
+  if (shouldHold) {
+    if (wakeLock && !wakeLock.released) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch {}
+  } else if (wakeLock) {
+    const lock = wakeLock;
+    wakeLock = null;
+    lock.release().catch(() => {});
+  }
+}
 
 function tileFor(participant) {
   let tile = tiles.get(participant.identity);
@@ -318,9 +374,11 @@ function removeTile(identity) {
 }
 
 function resetStage() {
+  stopLobbyPolling();
   if ($('share-dialog').open) $('share-dialog').close();
   setStatsOpen(false);
   setPeopleOpen(false);
+  setShortcutsOpen(false);
   hideControls();
   clearTimeout(toastTimer);
   $('toast').hidden = true;
@@ -341,6 +399,7 @@ function resetStage() {
   picked = false;
   sharing = false;
   statusText = 'Conectando…';
+  syncWakeLock();
 }
 
 function showLocalScreen(room, video) {
@@ -371,6 +430,12 @@ function screensOnAir() {
     .filter(p => p.getTrackPublication(Track.Source.ScreenShare)).length;
 }
 
+function otherBroadcastersCount() {
+  if (!live) return 0;
+  return [...live.room.remoteParticipants.values()]
+    .filter(p => p.getTrackPublication(Track.Source.ScreenShare)).length;
+}
+
 function render() {
   const list = [...tiles.values()].filter(t => t.hasVideo);
   if (focus && !list.some(t => t.identity === focus)) { focus = null; picked = false; }
@@ -387,7 +452,7 @@ function render() {
   for (const t of tiles.values()) {
     const visible = t.hasVideo && (grid || t.identity === focus);
     t.el.hidden = !visible;
-    t.label.textContent = t.isLocal ? 'Você' : (t.participant.name || 'Alguém');
+    t.label.textContent = t.isLocal ? 'Você' : (t.participant.name || (t.identity === 'host' ? 'Anfitrião' : 'Alguém'));
     // Na grade respeita mudo/volume individual; em destaque toca só a tela focada.
     if (grid) {
       t.audio.muted = masterMuted || t.muted;
@@ -407,7 +472,9 @@ function render() {
     t.soloBtn.title = isSolo ? 'Ouvir todas as telas' : 'Ouvir só esta tela';
   }
 
-  const tabs = list.length > 1 ? [{ id: null, text: '▦ Grade' }, ...list.map(t => ({ id: t.identity, text: t.isLocal ? 'Você' : (t.participant.name || 'Alguém') }))] : [];
+  const tabs = list.length > 1
+    ? [{ id: null, text: '▦ Grade' }, ...list.map(t => ({ id: t.identity, text: t.isLocal ? 'Você' : (t.participant.name || (t.identity === 'host' ? 'Anfitrião' : 'Alguém')) }))]
+    : [];
   $('tabs').hidden = !tabs.length;
   $('stage').classList.toggle('has-tabs', tabs.length > 0);
   $('tabs').replaceChildren(...tabs.map(({ id, text }) => {
@@ -512,7 +579,7 @@ function wireRoom(room) {
     })
     .on(RoomEvent.TrackPublished, (pub, p) => {
       if (p && !p.isLocal && pub?.source === Track.Source.ScreenShare) {
-        const name = p.name || 'Alguém';
+        const name = p.name || (p.identity === 'host' ? 'Anfitrião' : 'Alguém');
         const switched = Date.now() - (lastUnpublishedAt.get(p.identity) || 0) < 5000;
         lastUnpublishedAt.delete(p.identity);
         toast(switched ? `${name} trocou a tela.` : `${name} começou a transmitir.`, 3500);
@@ -534,7 +601,7 @@ function wireRoom(room) {
     .on(RoomEvent.ParticipantDisconnected, p => {
       lastUnpublishedAt.delete(p.identity);
       removeTile(p.identity);
-      if (!p.isLocal) toast(`${p.identity === 'host' ? 'Anfitrião' : (p.name || 'Alguém')} saiu da sala.`, 3500);
+      if (!p.isLocal) toast(`${p.name || (p.identity === 'host' ? 'Anfitrião' : 'Alguém')} saiu da sala.`, 3500);
     })
     .on(RoomEvent.AudioPlaybackStatusChanged, () => { $('unmute').hidden = room.canPlaybackAudio; })
     .on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
@@ -566,8 +633,12 @@ async function startStream() {
   $('start-error').textContent = '';
   startBusy = true;
   btn.disabled = true;
+  stopLobbyPolling();
 
+  const hostName = $('host-name').value;
+  syncNameInputs(hostName);
   const opts = { quality: $('quality-select').value, audio: $('audio').checked };
+  savePreferredQuality(opts.quality);
   const { q, captureOptions } = buildCaptureConfig(opts.quality, opts.audio);
   const room = new Room({ adaptiveStream: true, dynacast: true });
   let tracks;
@@ -577,19 +648,21 @@ async function startStream() {
     console.error(err);
     startBusy = false;
     btn.disabled = false;
+    startLobbyPolling();
     $('start-error').textContent = err.name === 'NotAllowedError'
       ? 'Você cancelou a escolha da tela.'
-      : 'Não foi possível iniciar a transmissão. Veja se o navegador permite compartilhar a tela.';
+      : 'Não foi possível capturar a tela. Veja se o navegador permite compartilhar a tela.';
     return;
   }
 
   let session;
   try {
-    session = await api('/api/start', { name: $('name').value });
+    session = await api('/api/start', { name: hostName });
   } catch (err) {
     tracks.forEach(t => t.stop());
     startBusy = false;
     btn.disabled = false;
+    startLobbyPolling();
     $('start-error').textContent = err.message || 'Não foi possível iniciar a transmissão.';
     return;
   }
@@ -598,13 +671,17 @@ async function startStream() {
     tracks.forEach(t => t.stop());
     startBusy = false;
     btn.disabled = false;
-    showViewerJoin(session, 'Já existe uma transmissão no ar. Entre como convidado para assistir e, se quiser, compartilhar sua tela.');
+    showViewerJoin(
+      { live: true, hostLive: session.hostLive, starting: !session.hostLive, full: false, maxViewers: session.maxViewers },
+      'Já existe uma transmissão no ar. Entre como convidado para assistir e, se quiser, compartilhar sua tela.'
+    );
     return;
   }
   if (session.role !== 'host') {
     tracks.forEach(t => t.stop());
     startBusy = false;
     btn.disabled = false;
+    startLobbyPolling();
     $('start-error').textContent = 'O servidor não reconheceu o papel desta conexão.';
     return;
   }
@@ -617,10 +694,16 @@ async function startStream() {
     await room.connect(livekitUrl(session.url), session.token, connectOptions(session));
     room.on(RoomEvent.Disconnected, () => {
       if (live?.room !== room) return;
+      const wasHost = live.role === 'host';
+      const activeHostSession = hostSession;
       live = null;
       hostSession = null;
-      api('/api/stop', { room: session.room, hostSecret: session.hostSecret }).catch(() => {});
-      ended('Transmissão encerrada', 'A conexão com o servidor caiu.');
+      if (wasHost && activeHostSession) {
+        api('/api/stop', { room: activeHostSession.room, hostSecret: activeHostSession.hostSecret }).catch(() => {});
+        ended('Transmissão encerrada', 'A conexão com o servidor caiu.');
+      } else {
+        ended('Transmissão encerrada', 'Não há mais ninguém transmitindo na sala.');
+      }
     });
     currentShareOpts = opts;
     video = await publishCapturedTracks(room, tracks, q, opts.audio);
@@ -633,9 +716,10 @@ async function startStream() {
     await room.disconnect().catch(() => {});
     resetStage();
     show('home');
+    startLobbyPolling();
     startBusy = false;
     btn.disabled = false;
-    $('start-error').textContent = 'Não foi possível iniciar a transmissão. Veja se o navegador permite compartilhar a tela.';
+    $('start-error').textContent = 'Não foi possível conectar ao servidor de vídeo. Verifique sua internet e tente novamente.';
     return;
   }
   startBusy = false;
@@ -660,6 +744,7 @@ async function startStream() {
   $('share').hidden = true;
   statusText = '';
   show('live');
+  syncWakeLock();
   render();
 }
 
@@ -672,25 +757,54 @@ function updateViewers() {
     li.textContent = (p.name || 'Alguém') + (p.getTrackPublication(Track.Source.ScreenShare) ? ' · transmitindo' : '');
     return li;
   }));
+  $('stop').textContent = otherBroadcastersCount() > 0 ? 'Parar minha tela' : 'Parar transmissão';
 }
 
 async function stopStream(silent = false) {
-  if (live?.role !== 'host') return;
+  if (live?.role !== 'host' || stopBusy) return;
+  stopBusy = true;
   const { room, code, session } = live;
-  live = null;
-  hostSession = null;
-  const res = await api('/api/stop', { room: code, hostSecret: session.hostSecret }).catch(() => null);
-  await room.disconnect();
-  if (silent) resetStage();
-  else if (res?.keptAlive) {
-    ended('Você saiu da transmissão', 'Você parou de compartilhar a tela, mas a sala continua no ar porque outro participante ainda está transmitindo.');
-  } else {
-    ended('Transmissão encerrada', 'Você parou de compartilhar a tela.');
+  const stayWatching = !silent && otherBroadcastersCount() > 0;
+  try {
+    const res = await api('/api/stop', { room: code, hostSecret: session.hostSecret, stayWatching }).catch(() => null);
+
+    if (stayWatching && res?.keptAlive && res?.identity && res?.key) {
+      hostSession = null;
+      activeLocalVideo = null;
+      await unpublishScreen(room);
+      live.role = 'viewer';
+      live.session = { ...session, identity: res.identity, key: res.key, hostSecret: undefined };
+      sharing = false;
+      $('view-live').classList.add('watch');
+      $('host-panel').hidden = true;
+      $('host-audio').hidden = true;
+      $('host-status').textContent = '';
+      $('share').hidden = !(live.session.maxScreens > 1 && canCapture);
+      document.title = 'Assistindo · FastLive';
+      render();
+      toast('Você parou de transmitir e continua assistindo a sala.', 4500);
+      return;
+    }
+
+    live = null;
+    hostSession = null;
+    await room.disconnect();
+    if (silent) resetStage();
+    else if (res?.keptAlive) {
+      ended('Você saiu da transmissão', 'Você parou de compartilhar a tela, mas a sala continua no ar porque outro participante ainda está transmitindo.');
+    } else {
+      ended('Transmissão encerrada', 'Você parou de compartilhar a tela.');
+    }
+  } finally {
+    stopBusy = false;
   }
 }
 
 $('start-form').addEventListener('submit', e => { e.preventDefault(); startStream(); });
 $('stop').addEventListener('click', () => stopStream());
+$('quality-select').addEventListener('change', () => savePreferredQuality($('quality-select').value));
+$('host-name').addEventListener('input', () => syncNameInputs($('host-name').value));
+$('name').addEventListener('input', () => syncNameInputs($('name').value));
 $('copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText($('share-link').value);
@@ -703,55 +817,84 @@ $('copy').addEventListener('click', async () => {
 });
 window.addEventListener('beforeunload', e => { if (hostSession || live?.role === 'host' || sharing) e.preventDefault(); });
 window.addEventListener('pagehide', () => {
-  if (hostSession) navigator.sendBeacon('/api/stop', new Blob([JSON.stringify({ room: hostSession.room, hostSecret: hostSession.hostSecret })], { type: 'application/json' }));
+  if (hostSession) {
+    navigator.sendBeacon('/api/stop', new Blob([JSON.stringify({ room: hostSession.room, hostSecret: hostSession.hostSecret })], { type: 'application/json' }));
+  } else if (live?.role === 'viewer' && sharing && live.session?.identity && live.session?.key) {
+    navigator.sendBeacon('/api/unshare', new Blob([JSON.stringify({ room: live.code, identity: live.session.identity, key: live.session.key })], { type: 'application/json' }));
+  }
 });
 
 // ---------- Assistir ----------
 
-function showViewerJoin(session, description = '') {
-  pendingViewerSession = session;
-  $('join-error').textContent = '';
+function formatLobbyMeta(status) {
+  const parts = [];
+  if (status.broadcasters?.length) {
+    const names = status.broadcasters.slice(0, 2).join(' e ');
+    const extra = status.broadcasters.length > 2 ? ` +${status.broadcasters.length - 2}` : '';
+    parts.push(`${names}${extra} transmitindo`);
+  }
+  if (Number.isFinite(status.viewers) && Number.isFinite(status.maxViewers)) {
+    parts.push(`${status.viewers} de ${status.maxViewers} assistindo`);
+  }
+  return parts.join(' · ');
+}
+
+function showViewerJoin(status, description = '', { preserveError = false } = {}) {
+  if (status.full) {
+    $('join-error').textContent = `A sala está cheia (${status.maxViewers} de ${status.maxViewers} assistindo). Aguarde liberar uma vaga.`;
+  } else if (!preserveError) {
+    $('join-error').textContent = '';
+  }
   $('join-title').textContent = 'Entrar como convidado';
-  $('join-description').textContent = description || (session.hostLive
+  $('join-description').textContent = description || (status.hostLive
     ? 'Já existe alguém na sala. Entre para assistir e, se quiser, compartilhar sua tela.'
     : 'Alguém acabou de iniciar a transmissão. Você pode entrar e aguardar.');
+  const meta = formatLobbyMeta(status);
+  $('join-meta').textContent = meta;
+  $('join-meta').hidden = !meta;
   const btn = $('join-form').querySelector('button');
-  btn.disabled = false;
-  btn.textContent = session.hostLive ? 'Assistir transmissão' : 'Entrar e aguardar';
+  btn.disabled = Boolean(status.full) || joinBusy;
+  btn.textContent = status.full
+    ? 'Sala cheia'
+    : (status.hostLive ? 'Assistir transmissão' : 'Entrar e aguardar');
   show('join');
+  startLobbyPolling();
 }
 
 async function watch() {
-  if (live) return;
+  if (live || joinBusy) return;
   const btn = $('join-form').querySelector('button');
   $('join-error').textContent = '';
+  joinBusy = true;
   btn.disabled = true;
-  try { localStorage.setItem('fastlive-name', $('name').value); } catch {}
+  stopLobbyPolling();
+  syncNameInputs($('name').value);
 
   let session;
   try {
     session = await api('/api/enter', { name: $('name').value });
   } catch (err) {
+    joinBusy = false;
     btn.disabled = false;
     $('join-error').textContent = err.message || 'Não foi possível entrar na sala.';
+    startLobbyPolling();
     return;
   }
   if (session.role === 'idle') {
-    pendingViewerSession = null;
+    joinBusy = false;
     btn.disabled = false;
     prepareHostHome();
     return;
   }
   if (session.role !== 'viewer') {
+    joinBusy = false;
     btn.disabled = false;
     $('join-error').textContent = 'O servidor não reconheceu o papel desta conexão.';
+    startLobbyPolling();
     return;
   }
 
-  pendingViewerSession = null;
   const room = new Room({ adaptiveStream: true, dynacast: true });
-  // /api/enter já resolve o apelido público e devolve o código interno real.
-  // /api/share e /api/unshare precisam desse mesmo código.
   live = { room, role: 'viewer', code: session.room, session };
   wireRoom(room);
   room.on(RoomEvent.Disconnected, () => {
@@ -773,13 +916,16 @@ async function watch() {
   } catch (err) {
     console.error(err);
     live = null;
+    joinBusy = false;
     btn.disabled = false;
     ended('Não foi possível conectar', 'Verifique sua internet e abra o link de novo.');
     return;
   }
+  joinBusy = false;
   btn.disabled = false;
   setStatus('');
   document.title = 'Assistindo · FastLive';
+  syncWakeLock();
 }
 
 // Espera o servidor liberar a publicação (chega pela conexão com o LiveKit).
@@ -808,7 +954,7 @@ function closeShareDialog(result = null) {
   if (resolve) resolve(result);
 }
 
-function openShareDialog({ title, submitText, quality = '1080', audio = false }) {
+function openShareDialog({ title, submitText, quality = preferredQuality(), audio = false }) {
   if (shareDialogResolve) closeShareDialog(null);
   $('share-dialog-title').textContent = title;
   $('share-dialog-submit').textContent = submitText;
@@ -821,12 +967,13 @@ function openShareDialog({ title, submitText, quality = '1080', audio = false })
   });
 }
 
-async function startSharing(opts = { quality: '1080', audio: false }) {
+async function startSharing(opts = { quality: preferredQuality(), audio: false }) {
   const { room, code, session } = live;
   const cred = { room: code, identity: session.identity, key: session.key };
   let video;
   try {
     currentShareOpts = opts;
+    savePreferredQuality(opts.quality);
     video = await publishScreen(room, {
       ...opts,
       beforePublish: async () => {
@@ -843,7 +990,7 @@ async function startSharing(opts = { quality: '1080', audio: false }) {
   sharing = true;
   watchLocalVideoEnded(video);
   if (opts.audio && !hasAudio(room.localParticipant)) {
-    toast('Sua tela está sem áudio. Para mandar o som, troque para uma aba ou tela inteira marcando "Compartilhar áudio".');
+    toast('Sua tela está sem áudio. Use "Trocar tela" e escolha a janela do aplicativo, uma aba ou a tela inteira marcando a opção de áudio.');
   }
   render();
 }
@@ -873,15 +1020,29 @@ async function switchCurrentScreen() {
   try {
     const newVideo = await replaceScreen(live.room, opts);
     currentShareOpts = opts;
+    savePreferredQuality(opts.quality);
     watchLocalVideoEnded(newVideo);
     if (live.role === 'host') {
+      $('host-status').textContent = '';
       $('host-audio').hidden = !opts.audio || hasAudio(live.room.localParticipant);
     } else if (opts.audio && !hasAudio(live.room.localParticipant)) {
-      toast('Sua tela está sem áudio. Para mandar o som, troque para uma aba ou tela inteira marcando "Compartilhar áudio".');
+      toast('Sua tela está sem áudio. Use "Trocar tela" e escolha a janela do aplicativo, uma aba ou a tela inteira marcando a opção de áudio.');
     }
   } catch (err) {
     if (err.name === 'NotAllowedError') {
       toast('Troca cancelada. A tela anterior continua no ar.', 3500);
+    } else if (err.lostPrevious) {
+      console.error(err);
+      if (live?.role === 'viewer') {
+        sharing = false;
+        activeLocalVideo = null;
+        api('/api/unshare', { room: live.code, identity: live.session.identity, key: live.session.key }).catch(() => {});
+        toast('Erro ao publicar a nova tela. Sua transmissão foi interrompida.');
+      } else if (live?.role === 'host') {
+        activeLocalVideo = null;
+        $('host-status').textContent = 'Erro ao publicar a nova tela. Clique em "Trocar tela" para tentar novamente.';
+        toast('Erro ao publicar a nova tela. Clique em "Trocar tela" para tentar novamente.');
+      }
     } else {
       console.error(err);
       toast('Não foi possível trocar a tela.');
@@ -908,7 +1069,7 @@ $('share').addEventListener('click', async () => {
   const opts = await openShareDialog({
     title: 'Transmitir minha tela',
     submitText: 'Transmitir',
-    quality: '1080',
+    quality: preferredQuality(),
     audio: false,
   });
   if (!opts) return;
@@ -1206,9 +1367,9 @@ function updatePeople() {
   $('people-list').replaceChildren(...participants.map(p => {
     const li = document.createElement('li');
     const isHost = p.identity === 'host';
-    const baseName = isHost ? 'Anfitrião' : (p.name || 'Alguém');
+    const baseName = p.name || (isHost ? 'Anfitrião' : 'Alguém');
     const displayName = p.isLocal
-      ? (isHost ? 'Anfitrião (você)' : (baseName === 'Alguém' ? 'Você' : `${baseName} (você)`))
+      ? (baseName === 'Alguém' ? 'Você' : `${baseName} (você)`)
       : baseName;
     const suffix = p.getTrackPublication(Track.Source.ScreenShare) ? ' · transmitindo' : '';
     li.textContent = displayName + suffix;
@@ -1218,9 +1379,17 @@ function updatePeople() {
 
 function setPeopleOpen(open) {
   peopleOpen = Boolean(open);
+  if (peopleOpen && shortcutsOpen) setShortcutsOpen(false);
   $('people-panel').hidden = !peopleOpen;
   $('people-btn').setAttribute('aria-expanded', String(peopleOpen));
   if (peopleOpen) updatePeople();
+}
+
+function setShortcutsOpen(open) {
+  shortcutsOpen = Boolean(open);
+  if (shortcutsOpen && peopleOpen) setPeopleOpen(false);
+  $('shortcuts-panel').hidden = !shortcutsOpen;
+  $('shortcuts-btn').setAttribute('aria-expanded', String(shortcutsOpen));
 }
 
 async function updateStreamQuality() {
@@ -1285,10 +1454,12 @@ function hideControls() {
 
 const stageEl = $('stage');
 const controlsEl = stageEl.querySelector('.controls');
+if (isIOS) stageEl.classList.add('no-volume-slider');
 
 for (const ev of ['click', 'dblclick', 'pointerdown']) {
   $('quality-box').addEventListener(ev, e => e.stopPropagation());
   $('people-panel').addEventListener(ev, e => e.stopPropagation());
+  $('shortcuts-panel').addEventListener(ev, e => e.stopPropagation());
 }
 $('stream-quality').addEventListener('click', () => setStatsOpen(!statsOpen));
 $('people-btn').addEventListener('click', () => {
@@ -1296,6 +1467,11 @@ $('people-btn').addEventListener('click', () => {
   showControls();
 });
 $('people-close').addEventListener('click', () => setPeopleOpen(false));
+$('shortcuts-btn').addEventListener('click', () => {
+  setShortcutsOpen(!shortcutsOpen);
+  showControls();
+});
+$('shortcuts-close').addEventListener('click', () => setShortcutsOpen(false));
 
 $('watch-quality').addEventListener('focus', () => showControls({ persist: true }));
 $('watch-quality').addEventListener('blur', () => {
@@ -1351,10 +1527,9 @@ document.addEventListener('keydown', e => {
   const isTextField = (tag === 'INPUT' && !['range', 'checkbox', 'radio', 'button'].includes(e.target.type)) ||
     tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable;
   if (e.key === 'Escape') {
-    if (!document.fullscreenElement) {
-      if (peopleOpen) setPeopleOpen(false);
-      if (statsOpen) setStatsOpen(false);
-    }
+    if (peopleOpen) setPeopleOpen(false);
+    if (statsOpen) setStatsOpen(false);
+    if (shortcutsOpen) setShortcutsOpen(false);
     return;
   }
   if (isTextField) return;
@@ -1372,6 +1547,7 @@ document.addEventListener('keydown', e => {
     const delta = e.key === 'ArrowUp' ? 0.05 : -0.05;
     const next = Math.min(1, Math.max(0, Math.round((Number($('volume').value) + delta) * 20) / 20));
     $('volume').value = String(next);
+    writeStorage(STORAGE_VOLUME, next);
     if (next > 0) $('mute').dataset.muted = '0';
     applyVolume();
     showControls();
@@ -1401,11 +1577,16 @@ document.addEventListener('keydown', e => {
       setPeopleOpen(!peopleOpen);
       showControls();
     }
+  } else if (e.key === '?') {
+    e.preventDefault();
+    setShortcutsOpen(!shortcutsOpen);
+    showControls();
   }
 });
 
 $('volume').addEventListener('input', () => {
   $('mute').dataset.muted = '0';
+  writeStorage(STORAGE_VOLUME, $('volume').value);
   applyVolume();
   showControls({ persist: controlsPointerDown });
 });
@@ -1430,7 +1611,7 @@ $('tiles').addEventListener('click', e => {
   else showControls();
 });
 
-// ---------- Início ----------
+// ---------- Início e lobby ----------
 
 function prepareHostHome() {
   const btn = $('start-form').querySelector('button');
@@ -1447,57 +1628,88 @@ function prepareHostHome() {
     if (!$('start-error').textContent) $('start-error').textContent = 'No Firefox, o som vai por uma entrada de áudio: quando ele pedir o microfone, escolha "Monitor of …" (Linux) para enviar o som do computador.';
   }
   show('home');
+  startLobbyPolling();
+}
+
+function stopLobbyPolling() {
+  if (lobbyPollTimer) clearInterval(lobbyPollTimer);
+  lobbyPollTimer = null;
+}
+
+function startLobbyPolling() {
+  if (lobbyPollTimer || live || startBusy || joinBusy || document.visibilityState !== 'visible') return;
+  if ($('view-home').hidden && $('view-join').hidden) return;
+  lobbyPollTimer = setInterval(refreshLobbyState, LOBBY_POLL_MS);
 }
 
 $('join-form').addEventListener('submit', e => {
   e.preventDefault();
-  if (pendingViewerSession && !live) watch();
+  if (!live && !joinBusy) watch();
 });
 
 async function refreshLobbyState() {
-  if (!initialCheckDone || live || startBusy) return;
+  if (!initialCheckDone || live || startBusy || joinBusy) return;
   const onHome = !$('view-home').hidden;
   const onJoin = !$('view-join').hidden;
-  if (!onHome && !onJoin) return;
+  if (!onHome && !onJoin) {
+    stopLobbyPolling();
+    return;
+  }
   try {
-    const session = await api('/api/enter', { name: $('name').value });
-    if (live || startBusy) return;
-    if (session.role === 'viewer' && onHome) {
-      showViewerJoin(session);
-    } else if (session.role === 'idle' && onJoin) {
-      pendingViewerSession = null;
+    const status = await fetchStatus();
+    if (live || startBusy || joinBusy) return;
+    if (status.live) {
+      showViewerJoin(status, '', { preserveError: onJoin });
+    } else if (onJoin) {
       prepareHostHome();
     }
   } catch {}
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') refreshLobbyState();
+  syncWakeLock();
+  if (document.visibilityState === 'visible') {
+    refreshLobbyState();
+    startLobbyPolling();
+  } else {
+    stopLobbyPolling();
+  }
 });
 
+function restorePreferences() {
+  const savedName = readStorage(STORAGE_NAME) || '';
+  $('name').value = savedName;
+  $('host-name').value = savedName;
+
+  $('quality-select').value = preferredQuality();
+  $('audio').checked = false;
+
+  const savedVol = Number(readStorage(STORAGE_VOLUME));
+  if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
+    $('volume').value = String(savedVol);
+    $('mute').textContent = savedVol === 0 ? '🔇' : '🔊';
+  }
+}
+
 async function enterUnifiedLink() {
-  try {
-    $('name').value = localStorage.getItem('fastlive-name') || '';
-  } catch {}
+  restorePreferences();
   $('join-title').textContent = 'Conectando ao FastLive';
   $('join-description').textContent = 'Verificando se já existe alguém transmitindo…';
+  $('join-meta').hidden = true;
   $('join-form').querySelector('button').disabled = true;
   show('join');
   try {
-    const session = await api('/api/enter', { name: $('name').value });
-    if (session.role === 'idle') {
+    const status = await fetchStatus();
+    if (!status.live) {
       prepareHostHome();
       return;
     }
-    if (session.role === 'viewer') {
-      showViewerJoin(session);
-      return;
-    }
-    throw new Error('O servidor não reconheceu o papel desta conexão.');
+    showViewerJoin(status);
   } catch (err) {
     ended('Não foi possível entrar', err.message || 'Atualize a página e tente novamente.');
   } finally {
     initialCheckDone = true;
+    startLobbyPolling();
   }
 }
 

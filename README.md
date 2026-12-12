@@ -2,15 +2,15 @@
 
 Compartilhamento de tela simples e auto-hospedado, no estilo do "Go Live" do Discord, mas sem chat, sem servidores e sem contas. Uma pessoa transmite a tela (com áudio), manda um link, e os amigos assistem pelo navegador.
 
-> **FastLive** é um fork customizado do projeto [PeekMe](https://github.com/williampeixinho/PeekMe), adaptado com entrada unificada pela raiz do domínio, sem senha, definição automática de anfitrião para o primeiro visitante, qualidade padrão em 1080p 60fps, áudio inicialmente desmarcado e suporte a captura de áudio por janela do aplicativo (`windowAudio`).
+> **FastLive** é um fork customizado do projeto [PeekMe](https://github.com/williampeixinho/PeekMe), adaptado com entrada unificada pela raiz do domínio, sem senha, criação de sala sob demanda ao iniciar transmissão, qualidade padrão em 1080p 30 fps (H.264 com fallback VP8), áudio inicialmente desmarcado e suporte a captura de áudio por janela do aplicativo (`windowAudio`).
 
-- **Um link para todos:** abra `https://seu-dominio`. Se a sala estiver livre, você será anfitrião; se alguém já estiver nela, entrará como convidado.
-- **Transmitir:** o anfitrião escolhe a tela, janela ou aba e inicia. Não há senha de transmissão.
+- **Um link para todos:** abra `https://seu-dominio`. Se ninguém estiver transmitindo, você pode iniciar a transmissão como anfitrião; se já houver sala no ar, entra como convidado.
+- **Transmitir:** o anfitrião escolhe o nome opcional, qualidade, tela/janela/aba e inicia. Não há senha de transmissão.
 - **Assistir:** convidados podem informar um nome opcional e entrar pelo mesmo link. Funciona no celular também.
-- **Qualidade:** 720p ou 1080p a 60 fps, escolhida na hora de transmitir. Quem tem internet fraca recebe automaticamente uma versão menor.
-- **Áudio:** jogos e vídeos com som (veja [Navegadores e áudio](#navegadores-e-áudio)).
-- **Várias telas na mesma sala.** Quem assiste também pode clicar em **Transmitir minha tela** (sem senha). Com mais de uma tela no ar, cada pessoa escolhe qual ver em destaque ou vê todas em grade. O limite padrão é 3 telas ao mesmo tempo (`MAX_SCREENS`).
-- **Uma sala por vez.** A primeira pessoa que abre o link é anfitriã; as demais entram como convidadas. Quando o anfitrião para, a sala fecha para todos e a próxima pessoa que abrir o link poderá ser anfitriã.
+- **Qualidade:** 720p ou 1080p a 30 fps (codec preferencial H.264 com fallback VP8 e camada única para favorecer aceleração por hardware).
+- **Áudio:** jogos e vídeos com som, incluindo tentativa de áudio apenas da janela do aplicativo em navegadores compatíveis (veja [Navegadores e áudio](#navegadores-e-áudio)).
+- **Várias telas na mesma sala.** Quem assiste também pode clicar em **Transmitir minha tela** (sem senha) ou **Trocar tela** sem derrubar a sala. Com mais de uma tela no ar, cada pessoa escolhe qual ver em destaque ou vê todas em grade com controles individuais de volume/mudo/solo.
+- **Uma sala por vez.** A sala só é criada quando alguém clica em **Transmitir**. Se o anfitrião parar de compartilhar enquanto outro convidado ainda estiver transmitindo, a sala continua no ar (e o anfitrião pode permanecer assistindo) até o último transmissor parar ou sair.
 - Roda inteiro em Docker num servidor Linux, inclusive numa Raspberry Pi. Transmitir e assistir funciona em qualquer sistema, inclusive Windows (veja os [Requisitos](#requisitos)).
 
 > Licença MIT. Use, modifique e compartilhe à vontade.
@@ -319,7 +319,7 @@ Para **assistir**, qualquer navegador moderno serve, inclusive no celular. Para 
 | Qualquer | Safari | Transmite sem áudio |
 
 Dicas:
-- Compartilhar uma **janela** (em vez da tela inteira ou de uma aba) normalmente vai **sem som** no Chrome/Edge.
+- Em navegadores Chromium recentes (Chrome/Edge no Windows), compartilhar uma **janela** pode oferecer o áudio apenas daquele aplicativo (`windowAudio`). Compartilhar a tela inteira ainda pode capturar toda a mixagem do sistema (incluindo o Discord).
 - Se o navegador de quem assiste bloquear o som automático, aparece um botão para ativar o áudio.
 - Se a transmissão estiver sem som, o FastLive avisa tanto quem transmite quanto quem assiste.
 - A entrada de áudio é usada só no Firefox. Nos outros navegadores, se a tela vier sem som, o FastLive apenas avisa, para nunca transmitir o seu microfone por engano.
@@ -329,9 +329,9 @@ Dicas:
 ## Uso no dia a dia
 
 - **Mais ou menos espectadores:** mude `MAX_VIEWERS`. Faça a conta com o seu upload (tabela em [Requisitos](#requisitos)).
-- **Espectadores transmitindo:** quem assiste pelo computador vê o botão **Transmitir minha tela** enquanto houver vaga (`MAX_SCREENS`). Cada tela é enviada pelo servidor a quem estiver vendo, então mais telas pesam no upload. Para poupar internet, quem assiste só recebe o vídeo das telas que aparecem na página: com uma tela em destaque, as outras não chegam; na grade, cada uma vem numa versão menor. Para desligar, use `MAX_SCREENS=1`.
-- **Endereço:** anfitrião e convidados usam o mesmo endereço, a raiz do domínio (`https://seu-dominio`). `STATIC_WATCH_SLUG` é opcional e só mantém um apelido fixo para links antigos no formato `/assistir/<apelido>`.
-- **Encerrar:** clique em Parar no site. Se a aba for fechada, a sala some sozinha em cerca de um minuto.
+- **Espectadores transmitindo:** quem assiste pelo computador vê o botão **Transmitir minha tela** enquanto houver vaga (`MAX_SCREENS`). Cada tela é enviada pelo servidor a quem estiver vendo, então mais telas pesam no upload. Para desligar, use `MAX_SCREENS=1`.
+- **Endereço:** anfitrião e convidados usam o mesmo endereço, a raiz do domínio (`https://seu-dominio`).
+- **Encerrar:** clique em Parar no site. Se outro convidado ainda estiver transmitindo, o anfitrião para a própria tela e continua assistindo a sala. Se todos saírem ou fecharem a aba, a sala encerra automaticamente.
 - **Parar o servidor:** `docker compose down`. Para ligar de novo: `docker compose up -d` (no cenário B, liste os serviços como no passo B4).
 
 ---
@@ -410,6 +410,7 @@ Para rodar fora do Docker, suba um LiveKit local em modo de desenvolvimento e o 
 ```sh
 docker run --rm -p 7880:7880 -p 7881:7881 -p 7882:7882/udp livekit/livekit-server:v1.13 --dev
 cd app && npm install
+npm test
 LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=secret node server.js
 ```
 

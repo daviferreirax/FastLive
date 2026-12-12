@@ -10,8 +10,8 @@ rtc:
   # Anuncia também o IP da rede local, para quem está em casa conectar direto.
   advertise_internal_ip: true
 room:
-  # 1 transmissor + 5 espectadores
-  max_participants: 6
+  # Padrão para 1 transmissor + 10 espectadores (o app define MAX_VIEWERS + 1 ao criar cada sala)
+  max_participants: 11
   empty_timeout: 60
 logging:
   level: info
