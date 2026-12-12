@@ -1,11 +1,11 @@
 # Estado para passagem entre IAs
 
-Última atualização: 2026-11-29.
+Última atualização: 2026-12-12.
 
 ## Estado atual
 
-- Produção: `/home/ubuntu/fastlive`, branch `production`. Containers `fastlive-app-1`, `fastlive-livekit-1`, `fastlive-caddy-1` e `fastlive-duckdns-1` (com volumes HTTPS `fastlive_caddy_data` e `fastlive_caddy_config` preservados), configurado localmente em `.env` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`. Produção e teste estão alinhados novamente.
-- Teste: `/home/ubuntu/fastlive-staging`, branch `staging`. Container `fastlive-app-staging` (projeto `fastlive-staging`), configurado localmente em `.env.staging` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`.
+- Produção: `/home/ubuntu/fastlive`, branch `production`. Containers `fastlive-app-1`, `fastlive-livekit-1`, `fastlive-caddy-1` e `fastlive-duckdns-1` (com volumes HTTPS `fastlive_caddy_data` e `fastlive_caddy_config` preservados), configurado localmente em `.env` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`. Produção segue no commit `1674d16` sem alterações.
+- Teste: `/home/ubuntu/fastlive-staging`, branch `staging`. Container `fastlive-app-staging` (projeto `fastlive-staging`, `healthy`), configurado localmente em `.env.staging` com `MAX_VIEWERS=10` e `MAX_SCREENS=10`. Contém o pacote de correções de estabilidade, melhorias de UX/infraestrutura e testes automatizados aguardando validação manual do usuário.
 - Produção é acessada na raiz do domínio principal configurado no `.env` (`https://${DOMAIN}`); teste na raiz do subdomínio de teste (`https://${STAGING_DOMAIN}`).
 - Toda a identidade do projeto e da infraestrutura da VPS foi migrada para **FastLive**.
 
@@ -43,6 +43,11 @@
 
 - Promovida para produção em 2026-11-29 a criação da sala sob demanda validada em teste (sem reserva nem heartbeat infinito ao apenas abrir a página): `/api/enter` devolve `role: 'idle'` sem criar sala, `POST /api/start` cria a sala ao iniciar transmissão com janela inicial de 15 s (`HOST_START_GRACE_MS`), `/api/heartbeat` retorna `403` para encerrar abas antigas e o envio do formulário de convidado revalida o estado da sala (commit `16ba960` em `staging`; commit `107f516` em `production`; tag de retorno `production-before-on-demand-room-2026-11-29`). Não havia salas LiveKit ativas no momento do deploy.
 
+- **Em teste (`staging`) — pacote de correções, melhorias e testes (2026-12-12):**
+  - Backend (`app/server.js`): `iceServers()` com timeout de 5 s, deduplicação e execução fora de `serializeSession`; endpoint leve `GET /api/status` (sem gerar JWT/TURN) para o lobby; reconciliação de sala ativa no startup filtrada por metadata `owner` (`fastlive:<PORT>`) para não misturar produção e teste no LiveKit compartilhado; `SIGTERM`/`SIGINT` graceful shutdown; `crypto.timingSafeEqual` na validação de `hostSecret`; rate limiting por IP em `/api/*`; headers de segurança (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`); limpeza de sockets no proxy WebSocket `/rtc`; leitura assíncrona de arquivos estáticos; suporte a `stayWatching` em `/api/stop` (anfitrião para a própria tela e continua assistindo quando outro convidado está transmitindo, podendo voltar a transmitir); nome personalizado do anfitrião; remoção da rota morta `/api/watch`.
+  - Frontend (`app/public/`): polling leve no lobby via `/api/status` (a cada 5 s enquanto visível) exibindo transmissores/espectadores e sala cheia sem expulsar para tela de erro; recuperação limpa em erro pós-`unpublishScreen` no `Trocar tela`; trava `joinBusy` contra duplo envio no formulário de convidado e `stopBusy` no botão parar; `sendBeacon('/api/unshare')` no `pagehide` para convidado transmitindo; mensagem de erro de conexão distinta da de permissão de captura; persistência de volume e qualidade preferida em `localStorage` (mantendo áudio sempre desmarcado por padrão); Screen Wake Lock enquanto assistindo/transmitindo; painel de atalhos (`?`), `Esc` fechando painéis e responsividade da barra `.controls` no mobile/iOS; remoção de `layers` não utilizados em `QUALITIES`; atualização de textos de áudio sem som e `README.md`.
+  - Infra/qualidade: `HEALTHCHECK` no `app/Dockerfile`, headers de segurança no `Caddyfile`, `max_participants: 11` no `livekit.yaml` e suíte de 8 testes automatizados (`app/server.test.js`, `npm test` com `node --test`).
+
 ## Próximo passo
 
-Repositório privado `git@github.com:daviferreirax/FastLive.git` configurado como `origin`. Produção e teste estão alinhados e sincronizados com `origin` (branches `production` e `staging` e tag `production-before-on-demand-room-2026-11-29`). Aguardar o próximo pedido do usuário; não publicar alterações nem alterar produção sem pedido explícito.
+Aguardar testes manuais do usuário no ambiente de teste (`https://${STAGING_DOMAIN}`). Só promover para produção (`/home/ubuntu/fastlive`, branch `production`) e/ou publicar em `origin` quando o usuário pedir explicitamente.

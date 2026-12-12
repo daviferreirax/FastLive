@@ -5,7 +5,10 @@
   "license": "MIT",
   "description": "Compartilhamento de tela simples, estilo 'Go Live' do Discord.",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
   "engines": { "node": ">=20" },
   "dependencies": {
     "livekit-client": "^2.15.0",

@@ -19,6 +19,8 @@
       <h1>Iniciar transmissão</h1>
       <p class="muted">Ninguém está transmitindo agora. Escolha a qualidade e clique em Transmitir para abrir a sala.</p>
       <form id="start-form">
+        <label for="host-name">Seu nome (opcional)</label>
+        <input id="host-name" maxlength="24" autocomplete="nickname" placeholder="Anfitrião">
         <label for="quality-select">Qualidade</label>
         <select id="quality-select">
           <option value="720">720p · 30 fps (mais leve)</option>
@@ -59,6 +61,7 @@
         </select>
         <button id="switch-screen" class="share secondary" type="button" hidden>🔄 Trocar tela</button>
         <button id="share" class="share" type="button" hidden>🖥️ Transmitir minha tela</button>
+        <button id="shortcuts-btn" class="shortcuts-btn" type="button" aria-expanded="false" aria-controls="shortcuts-panel" title="Atalhos de teclado (?)">?</button>
         <button id="fullscreen" type="button" title="Tela cheia (F)">⛶</button>
       </div>
       <aside id="people-panel" class="people-panel" aria-label="Pessoas na sala" hidden>
@@ -68,6 +71,23 @@
         </div>
         <p class="muted small people-summary"><strong id="people-viewer-count">0</strong> de <span id="people-viewer-max">5</span> assistindo</p>
         <ul id="people-list" class="viewers"></ul>
+      </aside>
+      <aside id="shortcuts-panel" class="people-panel shortcuts-panel" aria-label="Atalhos de teclado" hidden>
+        <div class="people-head">
+          <h2>Atalhos</h2>
+          <button id="shortcuts-close" class="people-close" type="button" aria-label="Fechar atalhos" title="Fechar (Esc)">✕</button>
+        </div>
+        <dl class="shortcuts-list">
+          <dt><kbd>F</kbd></dt><dd>Tela cheia</dd>
+          <dt><kbd>M</kbd></dt><dd>Silenciar / ativar som</dd>
+          <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Ajustar volume</dd>
+          <dt><kbd>G</kbd></dt><dd>Modo grade</dd>
+          <dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Focar tela</dd>
+          <dt><kbd>I</kbd></dt><dd>Estatísticas do vídeo</dd>
+          <dt><kbd>P</kbd></dt><dd>Pessoas na sala</dd>
+          <dt><kbd>?</kbd></dt><dd>Mostrar atalhos</dd>
+          <dt><kbd>Esc</kbd></dt><dd>Fechar painéis</dd>
+        </dl>
       </aside>
       <dialog id="share-dialog" class="dialog">
         <form id="share-dialog-form">
@@ -95,7 +115,7 @@
       </div>
       <p class="muted"><strong id="viewer-count">0</strong> de <span id="viewer-max">5</span> assistindo</p>
       <ul id="viewer-list" class="viewers"></ul>
-      <p id="host-audio" class="warn small" hidden>Sem áudio. Para transmitir o som, pare e escolha uma aba ou a tela inteira marcando "Compartilhar áudio".</p>
+      <p id="host-audio" class="warn small" hidden>Sem áudio. Use "Trocar tela" e escolha a janela do aplicativo, uma aba ou a tela inteira marcando a opção de áudio.</p>
       <p id="host-status" class="muted small"></p>
       <div class="panel-actions">
         <button id="host-switch" type="button">🔄 Trocar tela</button>
@@ -109,6 +129,7 @@
     <section class="card">
       <h1 id="join-title">Entrar como convidado</h1>
       <p id="join-description" class="muted">Alguém está compartilhando a tela com você.</p>
+      <p id="join-meta" class="small muted join-meta" hidden></p>
       <form id="join-form">
         <label for="name">Seu nome (opcional)</label>
         <input id="name" maxlength="24" autocomplete="nickname">
