@@ -1,51 +1,38 @@
-// FastLive no navegador: transmitir ou assistir uma tela via LiveKit.
-const { Room, RoomEvent, Track, AudioPresets, ConnectionQuality, VideoQuality } = LivekitClient;
+// FastLive no navegador: orquestração do palco, lobby, controles e ciclo de vida LiveKit.
+import { QUALITIES, WATCH_QUALITY_DIMS, buildCaptureConfig, formatLobbyMeta } from './utils.js';
+import {
+  STORAGE_NAME,
+  STORAGE_VOLUME,
+  api,
+  connectOptions,
+  fetchStatus,
+  livekitUrl,
+  preferredQuality,
+  readStorage,
+  savePreferredQuality,
+  writeStorage,
+} from './api.js';
+import {
+  canCapture,
+  createScreenTracksWithWindowAudio,
+  hasAudio,
+  isFirefox,
+  isIOS,
+  publishCapturedTracks,
+  publishScreen,
+  replaceScreen,
+  unpublishScreenTracks,
+  waitForPermission,
+} from './capture.js';
+import { readTileStreamQuality, renderStreamStats } from './stats.js';
+
+const { Room, RoomEvent, Track, ConnectionQuality, VideoQuality } = window.LivekitClient;
 
 const $ = id => document.getElementById(id);
 const views = ['home', 'live', 'join', 'ended'];
 function show(name) {
   for (const v of views) $(`view-${v}`).hidden = v !== name;
   $('live-badge').hidden = name !== 'live';
-}
-const isFirefox = /firefox/i.test(navigator.userAgent);
-const isIOS = /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
-  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const canCapture = window.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
-
-const STORAGE_NAME = 'fastlive-name';
-const STORAGE_VOLUME = 'fastlive-volume';
-const STORAGE_QUALITY = 'fastlive-quality';
-
-function readStorage(key) {
-  try { return localStorage.getItem(key); } catch { return null; }
-}
-function writeStorage(key, value) {
-  try { localStorage.setItem(key, String(value)); } catch {}
-}
-
-// Por padrão o LiveKit fica no mesmo domínio do site (o Caddy encaminha /rtc).
-function livekitUrl(url) {
-  if (url) return url;
-  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
-}
-
-// Servidores TURN extras (Cloudflare), quando o servidor fornece.
-function connectOptions(session) {
-  return session.iceServers?.length ? { rtcConfig: { iceServers: session.iceServers } } : {};
-}
-
-async function api(path, body) {
-  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Algo deu errado.'), { status: res.status });
-  return data;
-}
-
-async function fetchStatus() {
-  const res = await fetch('/api/status', { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Algo deu errado.'), { status: res.status });
-  return data;
 }
 
 function ended(title, text) {
@@ -56,162 +43,19 @@ function ended(title, text) {
   document.title = 'FastLive';
 }
 
-// ---------- Transmitir ----------
-
-// Qualidades que quem transmite pode escolher (camada única a 30 fps para favorecer aceleração por hardware).
-const QUALITIES = {
-  '720': {
-    resolution: { width: 1280, height: 720, frameRate: 30 },
-    encoding: { maxBitrate: 3_000_000, maxFramerate: 30 },
-  },
-  '1080': {
-    resolution: { width: 1920, height: 1080, frameRate: 30 },
-    encoding: { maxBitrate: 5_000_000, maxFramerate: 30 },
-  },
-};
-const SCREEN_CAPTURE = {
-  contentHint: 'motion',
-  selfBrowserSurface: 'exclude',
-  surfaceSwitching: 'include',
-  systemAudio: 'include',
-};
-function preferredVideoCodec() {
-  try {
-    const codecs = RTCRtpSender.getCapabilities?.('video')?.codecs || [];
-    if (codecs.some(c => /^video\/h264$/i.test(c.mimeType))) return 'h264';
-  } catch {}
-  return 'vp8';
-}
-const PREFERRED_VIDEO_CODEC = preferredVideoCodec();
-const SCREEN_PUBLISH = {
-  videoCodec: PREFERRED_VIDEO_CODEC,
-  backupCodec: PREFERRED_VIDEO_CODEC === 'h264' ? { codec: 'vp8' } : false,
-  simulcast: false,
-  degradationPreference: 'maintain-framerate',
-  audioPreset: AudioPresets.musicHighQualityStereo,
-  dtx: false,
-  red: true,
-  forceStereo: true,
-};
-
-const MIC_CAPTURE = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 };
-const MIC_PUBLISH = { audioPreset: AudioPresets.musicHighQualityStereo, dtx: false, red: true, forceStereo: true };
-
-// O SDK LiveKit usado aqui ainda não repassa windowAudio para getDisplayMedia.
-// Injeta a opção só durante a chamada de captura; Chrome recente pode então
-// oferecer o áudio do aplicativo selecionado, em vez da mixagem inteira do sistema.
-async function createScreenTracksWithWindowAudio(participant, options) {
-  const mediaDevices = navigator.mediaDevices;
-  const original = mediaDevices.getDisplayMedia;
-  const wrapped = function (constraints) {
-    if (mediaDevices.getDisplayMedia === wrapped) mediaDevices.getDisplayMedia = original;
-    return original.call(mediaDevices, { ...constraints, windowAudio: options.audio ? 'window' : 'exclude' });
-  };
-  mediaDevices.getDisplayMedia = wrapped;
-  try {
-    return await participant.createScreenTracks(options);
-  } finally {
-    if (mediaDevices.getDisplayMedia === wrapped) mediaDevices.getDisplayMedia = original;
-  }
-}
-
-// Captura a tela e publica na sala. beforePublish roda entre a escolha da tela e a publicação
-// (quem assiste pede permissão ao servidor nessa hora). Devolve a faixa de vídeo.
-function buildCaptureConfig(quality, audio) {
-  const q = QUALITIES[quality] || QUALITIES['1080'];
-  return {
-    q,
-    captureOptions: {
-      ...SCREEN_CAPTURE,
-      resolution: q.resolution,
-      audio: audio && { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    },
-  };
-}
-
-async function publishCapturedTracks(room, tracks, q, audio) {
-  const lp = room.localParticipant;
-  try {
-    for (const track of tracks) {
-      await lp.publishTrack(track, { ...SCREEN_PUBLISH, screenShareEncoding: q.encoding });
-    }
-  } catch (err) {
-    tracks.forEach(t => t.stop());
-    throw err;
-  }
-  // O Firefox não manda o som junto com a tela: usa uma entrada de áudio (no Linux,
-  // "Monitor of …" envia o som do computador). Nos outros navegadores isso pegaria o
-  // microfone, então ali só avisamos que a tela está sem áudio.
-  if (audio && isFirefox && !tracks.some(t => t.kind === Track.Kind.Audio)) {
-    try {
-      await lp.setMicrophoneEnabled(true, MIC_CAPTURE, MIC_PUBLISH);
-    } catch (err) {
-      console.error('Sem entrada de áudio:', err);
-    }
-  }
-  const video = tracks.find(t => t.kind === Track.Kind.Video);
-  activeLocalVideo = video || null;
-  showLocalScreen(room, video);
-  return video;
-}
-
-async function publishScreen(room, { quality = '1080', audio = false, beforePublish } = {}) {
-  const { q, captureOptions } = buildCaptureConfig(quality, audio);
-  const tracks = await createScreenTracksWithWindowAudio(room.localParticipant, captureOptions);
-  if (beforePublish) {
-    try {
-      await beforePublish();
-    } catch (err) {
-      tracks.forEach(t => t.stop());
-      throw err;
-    }
-  }
-  return publishCapturedTracks(room, tracks, q, audio);
-}
-
-// Captura a nova tela antes de remover a atual: se o usuário cancelar o seletor,
-// a transmissão anterior continua no ar sem interromper a sala.
-async function replaceScreen(room, { quality = '1080', audio = false } = {}) {
-  const { q, captureOptions } = buildCaptureConfig(quality, audio);
-  const tracks = await createScreenTracksWithWindowAudio(room.localParticipant, captureOptions);
-  const newVideo = tracks.find(t => t.kind === Track.Kind.Video);
-  activeLocalVideo = newVideo || null;
-  await unpublishScreen(room);
-  try {
-    return await publishCapturedTracks(room, tracks, q, audio);
-  } catch (err) {
-    activeLocalVideo = null;
-    err.lostPrevious = true;
-    throw err;
-  }
-}
-
-async function unpublishScreen(room) {
-  const lp = room.localParticipant;
-  for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio, Track.Source.Microphone]) {
-    const pub = lp.getTrackPublication(source);
-    if (pub?.track) await lp.unpublishTrack(pub.track, true).catch(() => {});
-  }
-  const tile = tiles.get(lp.identity);
-  if (tile) { tile.hasVideo = false; tile.video.srcObject = null; }
-  render();
-}
-
-function hasAudio(participant) {
-  return !!(participant.getTrackPublication(Track.Source.ScreenShareAudio) || participant.getTrackPublication(Track.Source.Microphone));
-}
-
-// ---------- Telas na sala ----------
+// ---------- Estado da sala e do palco ----------
 
 let live = null;          // { room, role: 'host' | 'viewer', code, session }
 let hostSession = null;   // sessão do anfitrião, criada apenas quando ele inicia a transmissão
+let hostReconnectHandlers = null;
 let startBusy = false;
 let joinBusy = false;
 let stopBusy = false;
 let initialCheckDone = false;
 let lobbyPollTimer = null;
 let wakeLock = null;
-const tiles = new Map();  // identity -> { identity, participant, el, video, label, audio, isLocal, hasVideo, videoAt }
+const tiles = new Map();  // identity -> { identity, participant, el, video, label, audio, isLocal, hasVideo, videoAt, ... }
+const trackRenderTimers = new Set();
 let focus = null;         // identity da tela em destaque; null = grade
 let picked = false;       // a pessoa escolheu a visualização (senão, escolhemos sozinhos)
 let statusText = 'Conectando…';
@@ -219,11 +63,6 @@ let sharing = false;      // quem assiste está transmitindo a própria tela
 let shareBusy = false;    // pedido de transmitir/parar em andamento
 const CONTROLS_HIDE_MS = 3000;
 const LOBBY_POLL_MS = 5000;
-const WATCH_QUALITY_DIMS = {
-  '1080': { width: 1920, height: 1080 },
-  '720': { width: 1280, height: 720 },
-  '360': { width: 640, height: 360 },
-};
 let controlsHideTimer = null;
 let qualityPollTimer = null;
 let qualityReqSeq = 0;
@@ -239,15 +78,9 @@ let switchBusy = false;
 let currentShareOpts = { quality: '1080', audio: false };
 let shareDialogResolve = null;
 const lastUnpublishedAt = new Map();
-
-function preferredQuality() {
-  const saved = readStorage(STORAGE_QUALITY);
-  return QUALITIES[saved] ? saved : '1080';
-}
-
-function savePreferredQuality(quality) {
-  if (QUALITIES[quality]) writeStorage(STORAGE_QUALITY, quality);
-}
+let lastTabsKey = '';
+let lastViewersKey = '';
+let lastPeopleKey = '';
 
 function syncNameInputs(value) {
   const clean = String(value || '');
@@ -270,6 +103,13 @@ async function syncWakeLock() {
     wakeLock = null;
     lock.release().catch(() => {});
   }
+}
+
+function detachHostReconnectHandlers(room) {
+  if (!hostReconnectHandlers || !room) return;
+  room.off(RoomEvent.Reconnecting, hostReconnectHandlers.onReconnecting);
+  room.off(RoomEvent.Reconnected, hostReconnectHandlers.onReconnected);
+  hostReconnectHandlers = null;
 }
 
 function tileFor(participant) {
@@ -336,12 +176,12 @@ function tileFor(participant) {
       tile.volume = 1;
       volInput.value = '1';
     }
-    render();
+    syncAudioElements();
   });
   volInput.addEventListener('input', () => {
     tile.volume = Number(volInput.value);
     tile.muted = tile.volume === 0;
-    render();
+    syncAudioElements();
   });
   soloBtn.addEventListener('click', () => {
     const others = [...tiles.values()].filter(t => t !== tile && t.hasVideo && !t.isLocal && hasAudio(t.participant));
@@ -358,7 +198,7 @@ function tileFor(participant) {
       }
       for (const o of others) o.muted = true;
     }
-    render();
+    syncAudioElements();
   });
   tiles.set(participant.identity, tile);
   return tile;
@@ -367,14 +207,20 @@ function tileFor(participant) {
 function removeTile(identity) {
   const tile = tiles.get(identity);
   if (!tile) return;
-  tile.el.remove();
+  try { tile.audio.pause(); } catch {}
   tile.audio.srcObject = null;
+  tile.video.srcObject = null;
+  tile.el.remove();
   tiles.delete(identity);
   render();
 }
 
 function resetStage() {
   stopLobbyPolling();
+  for (const timer of trackRenderTimers) clearTimeout(timer);
+  trackRenderTimers.clear();
+  if (live?.room) detachHostReconnectHandlers(live.room);
+  hostReconnectHandlers = null;
   if ($('share-dialog').open) $('share-dialog').close();
   setStatsOpen(false);
   setPeopleOpen(false);
@@ -388,12 +234,16 @@ function resetStage() {
   $('people-list').replaceChildren();
   $('people-count').textContent = '0';
   $('people-btn').hidden = true;
+  $('unmute').hidden = true;
   watchQuality = 'auto';
   $('watch-quality').value = 'auto';
   $('watch-quality').hidden = true;
   activeLocalVideo = null;
   switchBusy = false;
   lastUnpublishedAt.clear();
+  lastTabsKey = '';
+  lastViewersKey = '';
+  lastPeopleKey = '';
   for (const id of [...tiles.keys()]) removeTile(id);
   focus = null;
   picked = false;
@@ -404,12 +254,23 @@ function resetStage() {
 
 function showLocalScreen(room, video) {
   if (!video) return;
+  activeLocalVideo = video;
   const tile = tileFor(room.localParticipant);
   tile.video.srcObject = new MediaStream([video.mediaStreamTrack]);
   tile.hasVideo = true;
   tile.lastStats = null;
   tile.lastAccel = '';
   tile.lastLimit = '';
+  render();
+}
+
+async function unpublishLocalScreen(room) {
+  await unpublishScreenTracks(room);
+  const tile = tiles.get(room.localParticipant.identity);
+  if (tile) {
+    tile.hasVideo = false;
+    tile.video.srcObject = null;
+  }
   render();
 }
 
@@ -436,24 +297,15 @@ function otherBroadcastersCount() {
     .filter(p => p.getTrackPublication(Track.Source.ScreenShare)).length;
 }
 
-function render() {
-  const list = [...tiles.values()].filter(t => t.hasVideo);
-  if (focus && !list.some(t => t.identity === focus)) { focus = null; picked = false; }
-  // Sem escolha da pessoa: uma tela fica em destaque, várias ficam em grade.
-  if (!picked) focus = list.length === 1 ? list[0].identity : null;
+// Atualiza apenas volume, mudo e botões de áudio sem reconstruir abas, listas ou consultar RTCStats.
+function syncAudioElements(videoTiles = [...tiles.values()].filter(t => t.hasVideo)) {
   const grid = focus === null;
-  $('stage').classList.toggle('grid', grid && list.length > 1);
-  // Com uma tela em destaque, ela ocupa a coluna toda.
-  $('tiles').style.setProperty('--cols', grid ? Math.ceil(Math.sqrt(list.length)) || 1 : 1);
-
   const masterMuted = $('mute').dataset.muted === '1';
   const masterVolume = Number($('volume').value);
-  const remoteAudioTiles = list.filter(t => !t.isLocal && hasAudio(t.participant));
+  $('mute').textContent = masterMuted || masterVolume === 0 ? '🔇' : '🔊';
+  const remoteAudioTiles = videoTiles.filter(t => !t.isLocal && hasAudio(t.participant));
+
   for (const t of tiles.values()) {
-    const visible = t.hasVideo && (grid || t.identity === focus);
-    t.el.hidden = !visible;
-    t.label.textContent = t.isLocal ? 'Você' : (t.participant.name || (t.identity === 'host' ? 'Anfitrião' : 'Alguém'));
-    // Na grade respeita mudo/volume individual; em destaque toca só a tela focada.
     if (grid) {
       t.audio.muted = masterMuted || t.muted;
       t.audio.volume = masterVolume * t.volume;
@@ -465,26 +317,49 @@ function render() {
     t.audioControls.hidden = !showTileAudio;
     t.muteBtn.textContent = t.muted || t.volume === 0 ? '🔇' : '🔊';
     t.muteBtn.title = t.muted ? 'Ativar som desta tela' : 'Silenciar esta tela';
-    t.volInput.value = String(t.volume);
+    if (document.activeElement !== t.volInput) t.volInput.value = String(t.volume);
     const isSolo = remoteAudioTiles.length > 1 && !t.muted && remoteAudioTiles.every(o => o === t || o.muted);
     t.soloBtn.hidden = remoteAudioTiles.length <= 1;
     t.soloBtn.setAttribute('aria-pressed', String(isSolo));
     t.soloBtn.title = isSolo ? 'Ouvir todas as telas' : 'Ouvir só esta tela';
   }
+}
+
+function render() {
+  const list = [...tiles.values()].filter(t => t.hasVideo);
+  if (focus && !list.some(t => t.identity === focus)) { focus = null; picked = false; }
+  // Sem escolha da pessoa: uma tela fica em destaque, várias ficam em grade.
+  if (!picked) focus = list.length === 1 ? list[0].identity : null;
+  const grid = focus === null;
+  $('stage').classList.toggle('grid', grid && list.length > 1);
+  // Com uma tela em destaque, ela ocupa a coluna toda.
+  $('tiles').style.setProperty('--cols', grid ? Math.ceil(Math.sqrt(list.length)) || 1 : 1);
+
+  for (const t of tiles.values()) {
+    const visible = t.hasVideo && (grid || t.identity === focus);
+    t.el.hidden = !visible;
+    const labelText = t.isLocal ? 'Você' : (t.participant.name || (t.identity === 'host' ? 'Anfitrião' : 'Alguém'));
+    if (t.label.textContent !== labelText) t.label.textContent = labelText;
+  }
+  syncAudioElements(list);
 
   const tabs = list.length > 1
     ? [{ id: null, text: '▦ Grade' }, ...list.map(t => ({ id: t.identity, text: t.isLocal ? 'Você' : (t.participant.name || (t.identity === 'host' ? 'Anfitrião' : 'Alguém')) }))]
     : [];
+  const tabsKey = tabs.map(t => `${t.id ?? ''}:${t.text}:${t.id === focus}`).join('|');
   $('tabs').hidden = !tabs.length;
   $('stage').classList.toggle('has-tabs', tabs.length > 0);
-  $('tabs').replaceChildren(...tabs.map(({ id, text }) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = text;
-    b.setAttribute('aria-pressed', String(id === focus));
-    b.addEventListener('click', e => { e.stopPropagation(); setFocus(id); });
-    return b;
-  }));
+  if (tabsKey !== lastTabsKey) {
+    lastTabsKey = tabsKey;
+    $('tabs').replaceChildren(...tabs.map(({ id, text }) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = text;
+      b.setAttribute('aria-pressed', String(id === focus));
+      b.addEventListener('click', e => { e.stopPropagation(); setFocus(id); });
+      return b;
+    }));
+  }
 
   $('waiting').textContent = statusText || 'Aguardando a tela…';
   $('waiting').hidden = !statusText && list.length > 0;
@@ -524,20 +399,21 @@ function render() {
   }
 }
 
-function applyWatchQualityToPub(pub) {
+function applyWatchQualityToPub(pub, { forceAuto = false } = {}) {
   if (!pub || pub.isLocal || pub.kind !== Track.Kind.Video) return;
   if (watchQuality === 'auto') {
-    pub.setVideoQuality(VideoQuality.HIGH);
+    // No modo Auto ao assinar uma faixa, não envia override manual para preservar o adaptiveStream.
+    if (forceAuto) pub.setVideoQuality(VideoQuality.HIGH);
   } else {
     const dims = WATCH_QUALITY_DIMS[watchQuality];
     if (dims) pub.setVideoDimensions(dims);
   }
 }
 
-function applyWatchQualityAll() {
+function applyWatchQualityAll({ forceAuto = false } = {}) {
   if (!live) return;
   for (const p of live.room.remoteParticipants.values()) {
-    applyWatchQualityToPub(p.getTrackPublication(Track.Source.ScreenShare));
+    applyWatchQualityToPub(p.getTrackPublication(Track.Source.ScreenShare), { forceAuto });
   }
 }
 
@@ -562,10 +438,14 @@ function wireRoom(room) {
         tile.lastAccel = '';
         tile.lastLimit = '';
         applyWatchQualityToPub(pub);
-        setTimeout(render, 3000);
+        const timer = setTimeout(() => {
+          trackRenderTimers.delete(timer);
+          if (live?.room === room) render();
+        }, 3000);
+        trackRenderTimers.add(timer);
       } else if (track.kind === Track.Kind.Audio) {
         track.attach(tile.audio);
-        applyVolume();
+        syncAudioElements();
         // Alguns navegadores bloqueiam o som até um novo clique.
         tile.audio.play().catch(() => { $('unmute').hidden = false; });
       }
@@ -692,6 +572,8 @@ async function startStream() {
   let video;
   try {
     await room.connect(livekitUrl(session.url), session.token, connectOptions(session));
+    // Aproveita o gesto de clique em "Transmitir" para liberar reprodução de áudio de convidados.
+    await room.startAudio().catch(() => {});
     room.on(RoomEvent.Disconnected, () => {
       if (live?.room !== room) return;
       const wasHost = live.role === 'host';
@@ -707,6 +589,7 @@ async function startStream() {
     });
     currentShareOpts = opts;
     video = await publishCapturedTracks(room, tracks, q, opts.audio);
+    showLocalScreen(room, video);
   } catch (err) {
     console.error(err);
     tracks.forEach(t => t.stop());
@@ -725,17 +608,18 @@ async function startStream() {
   startBusy = false;
   btn.disabled = false;
 
-  // O usuário clicou em "Parar de compartilhar" na barra do navegador.
   watchLocalVideoEnded(video);
-  // Avisa quando o navegador não entregou o áudio (janela ou caixa desmarcada).
   $('host-audio').hidden = !opts.audio || hasAudio(room.localParticipant);
 
-  // Sala única: anfitrião e convidados usam a raiz do domínio.
   $('share-link').value = location.origin;
   $('viewer-max').textContent = session.maxViewers;
+  hostReconnectHandlers = {
+    onReconnecting: () => { $('host-status').textContent = 'Conexão instável, reconectando…'; },
+    onReconnected: () => { $('host-status').textContent = ''; },
+  };
   room
-    .on(RoomEvent.Reconnecting, () => { $('host-status').textContent = 'Conexão instável, reconectando…'; })
-    .on(RoomEvent.Reconnected, () => { $('host-status').textContent = ''; });
+    .on(RoomEvent.Reconnecting, hostReconnectHandlers.onReconnecting)
+    .on(RoomEvent.Reconnected, hostReconnectHandlers.onReconnected);
 
   history.replaceState(null, '', '/');
   document.title = '🔴 Ao vivo · FastLive';
@@ -752,11 +636,16 @@ function updateViewers() {
   if (live?.role !== 'host') return;
   const viewers = [...live.room.remoteParticipants.values()];
   $('viewer-count').textContent = viewers.length;
-  $('viewer-list').replaceChildren(...viewers.map(p => {
-    const li = document.createElement('li');
-    li.textContent = (p.name || 'Alguém') + (p.getTrackPublication(Track.Source.ScreenShare) ? ' · transmitindo' : '');
-    return li;
-  }));
+  const rows = viewers.map(p => (p.name || 'Alguém') + (p.getTrackPublication(Track.Source.ScreenShare) ? ' · transmitindo' : ''));
+  const key = rows.join('|');
+  if (key !== lastViewersKey) {
+    lastViewersKey = key;
+    $('viewer-list').replaceChildren(...rows.map(text => {
+      const li = document.createElement('li');
+      li.textContent = text;
+      return li;
+    }));
+  }
   $('stop').textContent = otherBroadcastersCount() > 0 ? 'Parar minha tela' : 'Parar transmissão';
 }
 
@@ -771,7 +660,8 @@ async function stopStream(silent = false) {
     if (stayWatching && res?.keptAlive && res?.identity && res?.key) {
       hostSession = null;
       activeLocalVideo = null;
-      await unpublishScreen(room);
+      detachHostReconnectHandlers(room);
+      await unpublishLocalScreen(room);
       live.role = 'viewer';
       live.session = { ...session, identity: res.identity, key: res.key, hostSecret: undefined };
       sharing = false;
@@ -788,6 +678,7 @@ async function stopStream(silent = false) {
 
     live = null;
     hostSession = null;
+    detachHostReconnectHandlers(room);
     await room.disconnect();
     if (silent) resetStage();
     else if (res?.keptAlive) {
@@ -825,19 +716,6 @@ window.addEventListener('pagehide', () => {
 });
 
 // ---------- Assistir ----------
-
-function formatLobbyMeta(status) {
-  const parts = [];
-  if (status.broadcasters?.length) {
-    const names = status.broadcasters.slice(0, 2).join(' e ');
-    const extra = status.broadcasters.length > 2 ? ` +${status.broadcasters.length - 2}` : '';
-    parts.push(`${names}${extra} transmitindo`);
-  }
-  if (Number.isFinite(status.viewers) && Number.isFinite(status.maxViewers)) {
-    parts.push(`${status.viewers} de ${status.maxViewers} assistindo`);
-  }
-  return parts.join(' · ');
-}
 
 function showViewerJoin(status, description = '', { preserveError = false } = {}) {
   if (status.full) {
@@ -928,24 +806,6 @@ async function watch() {
   syncWakeLock();
 }
 
-// Espera o servidor liberar a publicação (chega pela conexão com o LiveKit).
-function waitForPermission(room) {
-  return new Promise((resolve, reject) => {
-    const check = () => {
-      if (!room.localParticipant.permissions?.canPublish) return;
-      clearTimeout(timer);
-      room.off(RoomEvent.ParticipantPermissionsChanged, check);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      room.off(RoomEvent.ParticipantPermissionsChanged, check);
-      reject(new Error('O servidor demorou para liberar a transmissão. Tente de novo.'));
-    }, 8000);
-    room.on(RoomEvent.ParticipantPermissionsChanged, check);
-    check();
-  });
-}
-
 function closeShareDialog(result = null) {
   const dlg = $('share-dialog');
   const resolve = shareDialogResolve;
@@ -981,6 +841,7 @@ async function startSharing(opts = { quality: preferredQuality(), audio: false }
         await waitForPermission(room);
       },
     });
+    showLocalScreen(room, video);
   } catch (err) {
     console.error(err);
     api('/api/unshare', cred).catch(() => {});
@@ -1000,7 +861,7 @@ async function stopSharing() {
   const { room, code, session } = live;
   sharing = false;
   activeLocalVideo = null;
-  await unpublishScreen(room);
+  await unpublishLocalScreen(room);
   await api('/api/unshare', { room: code, identity: session.identity, key: session.key }).catch(() => {});
   render();
 }
@@ -1018,7 +879,12 @@ async function switchCurrentScreen() {
   switchBusy = true;
   render();
   try {
-    const newVideo = await replaceScreen(live.room, opts);
+    const newVideo = await replaceScreen(live.room, {
+      ...opts,
+      beforeUnpublish: video => { activeLocalVideo = video; },
+      unpublish: unpublishLocalScreen,
+    });
+    showLocalScreen(live.room, newVideo);
     currentShareOpts = opts;
     savePreferredQuality(opts.quality);
     watchLocalVideoEnded(newVideo);
@@ -1109,18 +975,18 @@ $('share-dialog').addEventListener('close', () => {
 $('unmute').addEventListener('click', async () => {
   try {
     await live?.room.startAudio();
-    await Promise.all([...tiles.values()].map(t => t.audio.srcObject && t.audio.play()));
-    $('unmute').hidden = true;
+    const results = await Promise.allSettled([...tiles.values()].map(t => t.audio.srcObject && t.audio.play()));
+    const blocked = results.some(r => r.status === 'rejected' && r.reason?.name === 'NotAllowedError');
+    if (!blocked || live?.room.canPlaybackAudio) {
+      $('unmute').hidden = true;
+    }
   } catch (err) {
     console.error(err);
   }
 });
 
-function applyVolume() {
-  const volume = Number($('volume').value);
-  $('mute').textContent = $('mute').dataset.muted === '1' || volume === 0 ? '🔇' : '🔊';
-  render();
-}
+// ---------- Estatísticas, pessoas e controles ----------
+
 function isControlsVisible() {
   return $('stage').classList.contains('show-controls');
 }
@@ -1129,207 +995,6 @@ function activeVideoTile() {
   if (!live || focus === null) return null;
   const tile = tiles.get(focus);
   return tile?.hasVideo ? tile : null;
-}
-
-function formatBitrate(bps) {
-  if (!Number.isFinite(bps) || bps <= 0) return '';
-  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1).replace('.', ',')} Mbps`;
-  return `${Math.round(bps / 1000)} kbps`;
-}
-
-const LIMIT_LABELS = { none: 'Nenhum', cpu: 'CPU', bandwidth: 'Rede (upload)', other: 'Outro' };
-
-function describeAccel(powerEfficient, impl) {
-  const text = typeof impl === 'string' ? impl.trim() : '';
-  if (text) {
-    const hasHw = /External|MediaFoundation|D3D11|DXVA|NVENC|NVDEC|AMF|QSV|VAAPI|VideoToolbox|VDAVideo|MediaCodec/i.test(text);
-    const hasSw = /libvpx|OpenH264|FFmpeg|dav1d|libaom|Software/i.test(text);
-    if (hasHw && hasSw) return 'Misto (GPU+CPU)';
-    if (hasHw) return 'Hardware';
-    if (hasSw) {
-      const swName = text.match(/OpenH264|FFmpeg|libvpx|dav1d|libaom/i)?.[0];
-      return swName ? `Software (${swName})` : 'Software';
-    }
-  }
-  if (typeof powerEfficient === 'boolean') return powerEfficient ? 'Hardware' : 'Software';
-  return '';
-}
-
-async function readTileStreamQuality(tile) {
-  let width = tile.video.videoWidth || 0;
-  let height = tile.video.videoHeight || 0;
-  let fps = 0;
-  let bitrate = 0;
-  let codec = '';
-  let lossPct = null;
-  let jitter = null;
-  let rtt = null;
-  let accel = '';
-  let limitReason = '';
-
-  const track = tile.participant.getTrackPublication(Track.Source.ScreenShare)?.track;
-  if (track && typeof track.getRTCStatsReport === 'function') {
-    const report = await track.getRTCStatsReport().catch(() => null);
-    if (report) {
-      const codecs = new Map();
-      let candidateRtt = null;
-      for (const s of report.values()) {
-        if (s.type === 'codec') codecs.set(s.id, s);
-        else if (s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected) && Number.isFinite(s.currentRoundTripTime) && s.currentRoundTripTime > 0) {
-          candidateRtt = s.currentRoundTripTime;
-        }
-      }
-
-      if (!tile.isLocal) {
-        let inbound = null;
-        for (const s of report.values()) {
-          if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
-            inbound = s;
-            break;
-          }
-        }
-        if (inbound) {
-          if (!width || !height) {
-            width = inbound.frameWidth || width;
-            height = inbound.frameHeight || height;
-          }
-          if (Number.isFinite(inbound.framesPerSecond) && inbound.framesPerSecond > 0) {
-            fps = inbound.framesPerSecond;
-          }
-          const prev = tile.lastStats;
-          if (prev && Number.isFinite(inbound.timestamp) && inbound.timestamp > prev.timestamp) {
-            const dt = (inbound.timestamp - prev.timestamp) / 1000;
-            if (!(fps > 0) && Number.isFinite(inbound.framesDecoded) && Number.isFinite(prev.framesDecoded) && inbound.framesDecoded >= prev.framesDecoded) {
-              fps = (inbound.framesDecoded - prev.framesDecoded) / dt;
-            }
-            if (Number.isFinite(inbound.bytesReceived) && Number.isFinite(prev.bytes) && inbound.bytesReceived >= prev.bytes) {
-              bitrate = ((inbound.bytesReceived - prev.bytes) * 8) / dt;
-            }
-            if (
-              Number.isFinite(inbound.packetsReceived) && Number.isFinite(prev.packetsReceived) && inbound.packetsReceived >= prev.packetsReceived &&
-              Number.isFinite(inbound.packetsLost) && Number.isFinite(prev.packetsLost) && inbound.packetsLost >= prev.packetsLost
-            ) {
-              const dRecv = inbound.packetsReceived - prev.packetsReceived;
-              const dLost = inbound.packetsLost - prev.packetsLost;
-              if (dRecv + dLost > 0) lossPct = (dLost / (dRecv + dLost)) * 100;
-            }
-          }
-          if (lossPct === null && Number.isFinite(inbound.packetsReceived) && Number.isFinite(inbound.packetsLost) && inbound.packetsReceived + inbound.packetsLost > 0) {
-            lossPct = Math.max(0, (inbound.packetsLost / (inbound.packetsReceived + inbound.packetsLost)) * 100);
-          }
-          if (Number.isFinite(inbound.jitter) && inbound.jitter >= 0) jitter = inbound.jitter;
-          accel = describeAccel(inbound.powerEfficientDecoder, inbound.decoderImplementation);
-          if (inbound.codecId && codecs.get(inbound.codecId)?.mimeType) {
-            codec = codecs.get(inbound.codecId).mimeType.replace(/^video\//i, '').toUpperCase();
-          }
-          if (Number.isFinite(inbound.timestamp)) {
-            tile.lastStats = {
-              framesDecoded: inbound.framesDecoded,
-              bytes: inbound.bytesReceived,
-              packetsReceived: inbound.packetsReceived,
-              packetsLost: inbound.packetsLost,
-              timestamp: inbound.timestamp,
-            };
-          }
-        }
-      } else {
-        let best = null;
-        for (const s of report.values()) {
-          if (s.type !== 'outbound-rtp' || (s.kind !== 'video' && s.mediaType !== 'video') || s.active === false) continue;
-          const h = s.frameHeight || 0;
-          const bestH = best?.frameHeight || 0;
-          const hasFps = Number.isFinite(s.framesPerSecond) && s.framesPerSecond > 0;
-          const bestHasFps = best && Number.isFinite(best.framesPerSecond) && best.framesPerSecond > 0;
-          if (!best || h > bestH || (h === bestH && hasFps && !bestHasFps)) best = s;
-        }
-        if (best) {
-          if (!width || !height) {
-            width = best.frameWidth || width;
-            height = best.frameHeight || height;
-          }
-          if (Number.isFinite(best.framesPerSecond) && best.framesPerSecond > 0) {
-            fps = best.framesPerSecond;
-          }
-          const prev = tile.lastStats;
-          if (prev && Number.isFinite(best.timestamp) && best.timestamp > prev.timestamp) {
-            const dt = (best.timestamp - prev.timestamp) / 1000;
-            if (!(fps > 0) && Number.isFinite(best.framesSent) && Number.isFinite(prev.framesSent) && best.framesSent >= prev.framesSent) {
-              fps = (best.framesSent - prev.framesSent) / dt;
-            }
-            if (Number.isFinite(best.bytesSent) && Number.isFinite(prev.bytes) && best.bytesSent >= prev.bytes) {
-              bitrate = ((best.bytesSent - prev.bytes) * 8) / dt;
-            }
-          }
-          if (best.codecId && codecs.get(best.codecId)?.mimeType) {
-            codec = codecs.get(best.codecId).mimeType.replace(/^video\//i, '').toUpperCase();
-          }
-          accel = describeAccel(best.powerEfficientEncoder, best.encoderImplementation);
-          if (typeof best.qualityLimitationReason === 'string' && best.qualityLimitationReason) {
-            limitReason = LIMIT_LABELS[best.qualityLimitationReason] || best.qualityLimitationReason;
-          }
-          const remote = best.remoteId && report.get(best.remoteId);
-          if (remote && Number.isFinite(remote.roundTripTime) && remote.roundTripTime > 0) {
-            rtt = remote.roundTripTime;
-          }
-          if (Number.isFinite(best.timestamp)) {
-            tile.lastStats = {
-              framesSent: best.framesSent,
-              bytes: best.bytesSent,
-              timestamp: best.timestamp,
-            };
-          }
-        }
-      }
-      if (rtt === null && candidateRtt !== null) rtt = candidateRtt;
-    }
-    if (!(bitrate > 0) && Number.isFinite(track.currentBitrate) && track.currentBitrate > 0) {
-      bitrate = track.currentBitrate;
-    }
-    if (!(fps > 0)) {
-      const settingsFps = track.mediaStreamTrack?.getSettings?.()?.frameRate;
-      if (Number.isFinite(settingsFps) && settingsFps > 0) fps = settingsFps;
-    }
-  }
-
-  if (accel) tile.lastAccel = accel;
-  else accel = tile.lastAccel;
-  if (limitReason) tile.lastLimit = limitReason;
-  else if (tile.isLocal) limitReason = tile.lastLimit;
-
-  const res = width > 0 && height > 0 ? Math.min(width, height) : 0;
-  if (!res) return { label: '', details: [] };
-  const label = fps >= 1 ? `${res}p · ${Math.round(fps)} fps` : `${res}p`;
-  const details = [
-    ['Resolução', `${width}×${height}`],
-    ['Quadros', fps >= 1 ? `${Math.round(fps)} fps` : '—'],
-  ];
-  const bitrateText = formatBitrate(bitrate);
-  if (bitrateText) details.push(['Bitrate', bitrateText]);
-  if (codec) details.push(['Codec', codec]);
-  if (accel) details.push([tile.isLocal ? 'Encoder' : 'Decoder', accel]);
-  if (tile.isLocal && limitReason) details.push(['Limite', limitReason]);
-  if (!tile.isLocal && lossPct !== null) {
-    details.push(['Perda', lossPct === 0 ? '0%' : `${lossPct.toFixed(1).replace('.', ',')}%`]);
-  }
-  if (!tile.isLocal && Number.isFinite(jitter) && jitter >= 0) {
-    details.push(['Jitter', `${Math.round(jitter * 1000)} ms`]);
-  }
-  if (Number.isFinite(rtt) && rtt > 0) {
-    details.push(['Latência', `${Math.round(rtt * 1000)} ms`]);
-  }
-  return { label, details };
-}
-
-function renderStreamStats(details) {
-  const nodes = [];
-  for (const [key, val] of details) {
-    const dt = document.createElement('dt');
-    dt.textContent = key;
-    const dd = document.createElement('dd');
-    dd.textContent = val;
-    nodes.push(dt, dd);
-  }
-  $('stream-stats').replaceChildren(...nodes);
 }
 
 function setStatsOpen(open) {
@@ -1364,17 +1029,24 @@ function updatePeople() {
   $('people-count').textContent = participants.length;
   $('people-viewer-count').textContent = participants.filter(p => p.identity !== 'host').length;
   $('people-viewer-max').textContent = live.session.maxViewers || 5;
-  $('people-list').replaceChildren(...participants.map(p => {
-    const li = document.createElement('li');
+  const rows = participants.map(p => {
     const isHost = p.identity === 'host';
     const baseName = p.name || (isHost ? 'Anfitrião' : 'Alguém');
     const displayName = p.isLocal
       ? (baseName === 'Alguém' ? 'Você' : `${baseName} (você)`)
       : baseName;
     const suffix = p.getTrackPublication(Track.Source.ScreenShare) ? ' · transmitindo' : '';
-    li.textContent = displayName + suffix;
-    return li;
-  }));
+    return displayName + suffix;
+  });
+  const key = rows.join('|');
+  if (key !== lastPeopleKey) {
+    lastPeopleKey = key;
+    $('people-list').replaceChildren(...rows.map(text => {
+      const li = document.createElement('li');
+      li.textContent = text;
+      return li;
+    }));
+  }
 }
 
 function setPeopleOpen(open) {
@@ -1407,7 +1079,7 @@ async function updateStreamQuality() {
   $('stream-quality').textContent = label;
   $('quality-box').hidden = !label;
   if (statsOpen) {
-    renderStreamStats(details);
+    renderStreamStats($('stream-stats'), details);
     $('stream-stats').hidden = !details.length;
   }
 }
@@ -1415,6 +1087,7 @@ async function updateStreamQuality() {
 function stopQualityPolling() {
   if (qualityPollTimer) clearInterval(qualityPollTimer);
   qualityPollTimer = null;
+  for (const t of tiles.values()) t.lastStats = null;
 }
 
 function startQualityPolling() {
@@ -1479,7 +1152,7 @@ $('watch-quality').addEventListener('blur', () => {
 });
 $('watch-quality').addEventListener('change', () => {
   watchQuality = $('watch-quality').value;
-  applyWatchQualityAll();
+  applyWatchQualityAll({ forceAuto: watchQuality === 'auto' });
   $('watch-quality').blur();
   showControls();
 });
@@ -1549,7 +1222,7 @@ document.addEventListener('keydown', e => {
     $('volume').value = String(next);
     writeStorage(STORAGE_VOLUME, next);
     if (next > 0) $('mute').dataset.muted = '0';
-    applyVolume();
+    syncAudioElements();
     showControls();
   } else if (key === 'g') {
     const list = [...tiles.values()].filter(t => t.hasVideo);
@@ -1587,10 +1260,13 @@ document.addEventListener('keydown', e => {
 $('volume').addEventListener('input', () => {
   $('mute').dataset.muted = '0';
   writeStorage(STORAGE_VOLUME, $('volume').value);
-  applyVolume();
+  syncAudioElements();
   showControls({ persist: controlsPointerDown });
 });
-$('mute').addEventListener('click', () => { $('mute').dataset.muted = $('mute').dataset.muted === '1' ? '0' : '1'; applyVolume(); });
+$('mute').addEventListener('click', () => {
+  $('mute').dataset.muted = $('mute').dataset.muted === '1' ? '0' : '1';
+  syncAudioElements();
+});
 $('fullscreen').addEventListener('click', () => {
   const stage = $('stage');
   const video = tiles.get(focus)?.video || [...tiles.values()].find(t => t.hasVideo)?.video;

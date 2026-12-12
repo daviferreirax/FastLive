@@ -7,6 +7,17 @@ services:
     container_name: fastlive-app-staging
     restart: unless-stopped
     network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - .env.staging
     environment:
@@ -16,6 +27,5 @@ services:
       LIVEKIT_HTTP_URL: http://127.0.0.1:7880
       MAX_VIEWERS: ${MAX_VIEWERS:-5}
       MAX_SCREENS: ${MAX_SCREENS:-3}
-      STATIC_WATCH_SLUG: ${STATIC_WATCH_SLUG:-}
       CF_TURN_KEY_ID: ${CF_TURN_KEY_ID:-}
       CF_TURN_API_TOKEN: ${CF_TURN_API_TOKEN:-}

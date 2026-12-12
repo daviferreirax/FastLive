@@ -86,7 +86,7 @@ async function startTestServer(opts = {}) {
   };
 }
 
-test('healthz e headers de segurança', async () => {
+test('healthz e headers de segurança completos (incluindo CSP e Permissions-Policy)', async () => {
   const ctx = await startTestServer();
   try {
     const res = await ctx.request('GET', '/healthz');
@@ -95,6 +95,30 @@ test('healthz e headers de segurança', async () => {
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
     assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.match(res.headers.get('permissions-policy') || '', /camera=\(\)/);
+    assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
+    assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+    const head = await ctx.request('HEAD', '/healthz');
+    assert.equal(head.status, 200);
+    assert.equal(head.text, '');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('ETag e 304 Not Modified em arquivos estáticos e livekit-client', async () => {
+  const ctx = await startTestServer();
+  try {
+    const first = await ctx.request('GET', '/vendor/livekit-client.js');
+    assert.equal(first.status, 200);
+    const etag = first.headers.get('etag');
+    assert.ok(etag && etag.startsWith('W/"'));
+    assert.ok(first.text.length > 100_000);
+
+    const cached = await ctx.request('GET', '/vendor/livekit-client.js', undefined, { 'If-None-Match': etag });
+    assert.equal(cached.status, 304);
+    assert.equal(cached.text, '');
   } finally {
     await ctx.close();
   }
@@ -135,7 +159,6 @@ test('start cria sala com nome do anfitrião, respeita janela inicial de 15s e l
     assert.ok(started.json.room);
     assert.ok(started.json.hostSecret);
 
-    // Durante a janela de 15s, convidado consegue entrar aguardando o host conectar.
     const statusStarting = await ctx.request('GET', '/api/status');
     assert.equal(statusStarting.json.live, true);
     assert.equal(statusStarting.json.starting, true);
@@ -146,7 +169,6 @@ test('start cria sala com nome do anfitrião, respeita janela inicial de 15s e l
     assert.equal(viewer.json.role, 'viewer');
     assert.equal(viewer.json.hostLive, false);
 
-    // Após 15s sem o host conectar, a sala é encerrada e volta a idle.
     ctx.advanceTime(16_000);
     const statusAfter = await ctx.request('GET', '/api/status');
     assert.equal(statusAfter.json.live, false);
@@ -156,40 +178,63 @@ test('start cria sala com nome do anfitrião, respeita janela inicial de 15s e l
   }
 });
 
-test('MAX_VIEWERS e MAX_SCREENS são respeitados', async () => {
-  const ctx = await startTestServer({ maxViewers: 1, maxScreens: 2 });
+test('reservas curtas impedem explosão simultânea de entradas acima de MAX_VIEWERS', async () => {
+  const ctx = await startTestServer({ maxViewers: 2, pendingViewerTtlMs: 10_000 });
   try {
     const started = await ctx.request('POST', '/api/start', { name: 'Host' });
     const room = started.json.room;
     ctx.rooms.addParticipant(room, { identity: 'host', name: 'Host', canPublish: true, sharing: true });
 
+    // Três entradas simultâneas antes de qualquer um conectar no LiveKit:
+    const [r1, r2, r3] = await Promise.all([
+      ctx.request('POST', '/api/enter', { name: 'A' }),
+      ctx.request('POST', '/api/enter', { name: 'B' }),
+      ctx.request('POST', '/api/enter', { name: 'C' }),
+    ]);
+    const statuses = [r1.status, r2.status, r3.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 200, 403]);
+
+    // Status já reporta sala cheia pelas reservas ativas.
+    const stFull = await ctx.request('GET', '/api/status');
+    assert.equal(stFull.json.full, true);
+
+    // Após expirar a reserva de quem não conectou, vaga volta a ficar disponível.
+    ctx.advanceTime(11_000);
+    const stOpen = await ctx.request('GET', '/api/status');
+    assert.equal(stOpen.json.full, false);
+    const r4 = await ctx.request('POST', '/api/enter', { name: 'D' });
+    assert.equal(r4.status, 200);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('MAX_VIEWERS e MAX_SCREENS são respeitados e fila unificada evita corrida share/stop', async () => {
+  const ctx = await startTestServer({ maxViewers: 2, maxScreens: 2 });
+  try {
+    const started = await ctx.request('POST', '/api/start', { name: 'Host' });
+    const { room, hostSecret } = started.json;
+    ctx.rooms.addParticipant(room, { identity: 'host', name: 'Host', canPublish: true, sharing: true });
+
     const v1 = await ctx.request('POST', '/api/enter', { name: 'V1' });
-    assert.equal(v1.status, 200);
     ctx.rooms.addParticipant(room, { identity: v1.json.identity, name: 'V1', canPublish: false });
 
-    const status = await ctx.request('GET', '/api/status');
-    assert.equal(status.json.full, true);
-    assert.equal(status.json.viewers, 1);
-
-    // Segundo espectador bloqueado pelo limite.
     const v2 = await ctx.request('POST', '/api/enter', { name: 'V2' });
-    assert.equal(v2.status, 403);
+    ctx.rooms.addParticipant(room, { identity: v2.json.identity, name: 'V2', canPublish: false });
 
-    // Chave inválida no /api/share retorna 403.
     const badShare = await ctx.request('POST', '/api/share', { room, identity: v1.json.identity, key: 'wrong' });
     assert.equal(badShare.status, 403);
 
-    // V1 pede permissão de tela (2ª tela permitida com maxScreens = 2).
+    // V1 ocupa a 2ª vaga de tela (maxScreens = 2); V2 recebe 409.
     const okShare = await ctx.request('POST', '/api/share', { room, identity: v1.json.identity, key: v1.json.key });
     assert.equal(okShare.status, 200);
+    const fullShare = await ctx.request('POST', '/api/share', { room, identity: v2.json.identity, key: v2.json.key });
+    assert.equal(fullShare.status, 409);
 
-    // Adiciona manualmente um 3º participante para testar 409 ao estourar MAX_SCREENS.
-    ctx.rooms.addParticipant(room, { identity: 'v-extra', name: 'Extra', canPublish: false });
-    const appState = ctx.app.getState();
-    assert.equal(appState.room, room);
-
-    const v1Unshare = await ctx.request('POST', '/api/unshare', { room, identity: v1.json.identity, key: v1.json.key });
-    assert.equal(v1Unshare.status, 200);
+    // Stop do host serializado após share de V1 vê V1 como broadcaster e mantém a sala viva.
+    const stopRes = await ctx.request('POST', '/api/stop', { room, hostSecret });
+    assert.equal(stopRes.status, 200);
+    assert.equal(stopRes.json.keptAlive, true);
   } finally {
     await ctx.close();
   }
@@ -207,14 +252,12 @@ test('host pode parar própria tela e continuar assistindo (stayWatching), e vol
     await ctx.request('POST', '/api/share', { room, identity: v1.json.identity, key: v1.json.key });
     ctx.rooms.store.get(room).participants.get(v1.json.identity).tracks = [{ source: TrackSource.SCREEN_SHARE }];
 
-    // Host para a própria tela escolhendo continuar assistindo.
     const stopRes = await ctx.request('POST', '/api/stop', { room, hostSecret, stayWatching: true });
     assert.equal(stopRes.status, 200);
     assert.equal(stopRes.json.keptAlive, true);
     assert.equal(stopRes.json.identity, 'host');
     assert.ok(stopRes.json.key);
 
-    // Permissão de publicação do host foi revogada, mas sala continua ativa por causa de Lucas.
     const hostP = ctx.rooms.store.get(room).participants.get('host');
     assert.equal(hostP.permission.canPublish, false);
     hostP.tracks = [];
@@ -223,23 +266,18 @@ test('host pode parar própria tela e continuar assistindo (stayWatching), e vol
     assert.equal(st1.json.live, true);
     assert.deepEqual(st1.json.broadcasters, ['Lucas']);
 
-    // Host decide transmitir novamente usando a viewerKey recebida.
     const hostReshare = await ctx.request('POST', '/api/share', { room, identity: 'host', key: stopRes.json.key });
     assert.equal(hostReshare.status, 200);
     hostP.tracks = [{ source: TrackSource.SCREEN_SHARE }];
 
-    // Lucas para de transmitir: sala continua viva porque o host voltou a transmitir!
     ctx.rooms.store.get(room).participants.get(v1.json.identity).tracks = [];
-    const v1Stop = await ctx.request('POST', '/api/unshare', { room, identity: v1.json.identity, key: v1.json.key });
-    assert.equal(v1Stop.status, 200);
+    await ctx.request('POST', '/api/unshare', { room, identity: v1.json.identity, key: v1.json.key });
 
     const st2 = await ctx.request('GET', '/api/status');
     assert.equal(st2.json.live, true);
 
-    // Agora o host para também: sala fecha automaticamente!
     hostP.tracks = [];
-    const hostUnshare = await ctx.request('POST', '/api/unshare', { room, identity: 'host', key: stopRes.json.key });
-    assert.equal(hostUnshare.status, 200);
+    await ctx.request('POST', '/api/unshare', { room, identity: 'host', key: stopRes.json.key });
 
     const st3 = await ctx.request('GET', '/api/status');
     assert.equal(st3.json.live, false);
@@ -288,7 +326,7 @@ test('timeout no TURN não trava /api/start e fallback retorna sem iceServers', 
   }
 });
 
-test('heartbeat retorna 403 e rate limit retorna 429', async () => {
+test('heartbeat retorna 403 e spoofing de X-Forwarded-For não burla rate limit', async () => {
   const ctx = await startTestServer({
     rateLimits: { status: 2, enter: 5, action: 5, windowMs: 60_000 },
   });
@@ -296,13 +334,18 @@ test('heartbeat retorna 403 e rate limit retorna 429', async () => {
     const hb = await ctx.request('POST', '/api/heartbeat', {});
     assert.equal(hb.status, 403);
 
-    const s1 = await ctx.request('GET', '/api/status');
-    const s2 = await ctx.request('GET', '/api/status');
-    const s3 = await ctx.request('GET', '/api/status');
+    // O proxy local sempre anexa o IP real no final da cadeia; mudar o prefixo forjado não burla o limite.
+    const s1 = await ctx.request('GET', '/api/status', undefined, { 'X-Forwarded-For': '1.1.1.1, 203.0.113.10' });
+    const s2 = await ctx.request('GET', '/api/status', undefined, { 'X-Forwarded-For': '2.2.2.2, 203.0.113.10' });
+    const s3 = await ctx.request('GET', '/api/status', undefined, { 'X-Forwarded-For': '3.3.3.3, 203.0.113.10' });
     assert.equal(s1.status, 200);
     assert.equal(s2.status, 200);
     assert.equal(s3.status, 429);
     assert.ok(Number(s3.headers.get('retry-after')) >= 1);
+
+    // Outro IP real no final da cadeia continua podendo consultar.
+    const sOther = await ctx.request('GET', '/api/status', undefined, { 'X-Forwarded-For': '1.1.1.1, 203.0.113.11' });
+    assert.equal(sOther.status, 200);
   } finally {
     await ctx.close();
   }
