@@ -5,6 +5,8 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 
 ## [Não lançado]
 
+## [1.2.0] - 2026-12-13
+
 ### Recursos e melhorias
 - Entrada unificada pela raiz do domínio sem senha, com criação de sala sob demanda (`POST /api/start`), consulta leve de lobby (`GET /api/status`) e nome opcional para o anfitrião.
 - Captura de áudio por janela do aplicativo (`windowAudio`) com áudio desmarcado por padrão e qualidade padrão em 1080p a 30 fps (H.264 com fallback VP8, camada única para favorecer aceleração por hardware).
@@ -48,6 +50,7 @@ Primeira versão pública.
 - Instalação guiada por IA (Claude Code ou Codex) com um prompt pronto, além do passo a passo manual.
 - `/healthz` informa a versão em execução.
 
-[Não lançado]: https://github.com/daviferreirax/FastLive/compare/v1.1.0...HEAD
+[Não lançado]: https://github.com/daviferreirax/FastLive/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/daviferreirax/FastLive/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/daviferreirax/FastLive/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/daviferreirax/FastLive/releases/tag/v1.0.0
