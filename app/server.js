@@ -14,13 +14,27 @@ const LK_CLIENT = require.resolve('livekit-client'); // dist/livekit-client.umd.
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
 };
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "media-src 'self' blob:",
+  "connect-src 'self' ws: wss: https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
+  'Permissions-Policy': 'camera=(), geolocation=(), payment=(), usb=()',
+  'Content-Security-Policy': CSP,
 };
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const HOST_ID = 'host';
@@ -30,6 +44,10 @@ function safeEqual(a, b) {
   const ba = Buffer.from(String(a || ''));
   const bb = Buffer.from(String(b || ''));
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+function isLoopback(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
 function newCode() {
@@ -58,6 +76,10 @@ function formatRawHeaders(rawHeaders) {
   return lines.join('\r\n');
 }
 
+function weakEtag(stat) {
+  return `W/"${stat.size}-${Math.floor(stat.mtimeMs).toString(36)}"`;
+}
+
 function createApp(options = {}) {
   const port = Number(options.port ?? process.env.PORT ?? 3077);
   const apiKey = options.apiKey ?? process.env.LIVEKIT_API_KEY;
@@ -70,6 +92,7 @@ function createApp(options = {}) {
   const cfTurnApiToken = options.cfTurnApiToken ?? process.env.CF_TURN_API_TOKEN;
   const turnTimeoutMs = options.turnTimeoutMs ?? 5_000;
   const hostStartGraceMs = options.hostStartGraceMs ?? 15_000;
+  const pendingViewerTtlMs = options.pendingViewerTtlMs ?? 10_000;
   const roomOwner = options.roomOwner ?? process.env.ROOM_OWNER ?? `fastlive:${port}`;
   const now = options.now ?? (() => Date.now());
   const fetchImpl = options.fetchImpl ?? global.fetch;
@@ -82,13 +105,20 @@ function createApp(options = {}) {
     ...(options.rateLimits || {}),
   };
 
-  // Uma única sala ativa por vez neste app. A sala só é criada quando alguém inicia a transmissão.
+  // Uma única sala ativa por vez neste app. Todas as mutações de estado da sala
+  // passam por sessionQueue para evitar condições de corrida entre stop/share/unshare.
   let current = null; // { room, hostSecret, startedAt, hostLeft, hostReshared }
   let sessionQueue = Promise.resolve();
-  let shareQueue = Promise.resolve();
   let turnCache = null; // { iceServers, expires }
   let turnPromise = null;
   const rateBuckets = new Map();
+  // Reservas curtas de vaga entre a emissão do token e a conexão WebSocket no LiveKit.
+  const pendingViewers = new Map(); // identity -> { room, expiresAt }
+
+  function clearCurrent() {
+    current = null;
+    pendingViewers.clear();
+  }
 
   function isStarting(session) {
     return Boolean(session && !session.hostLeft && now() - session.startedAt < hostStartGraceMs);
@@ -116,12 +146,32 @@ function createApp(options = {}) {
     );
   }
 
-  function clientIp(req) {
-    const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.trim()) {
-      return xff.split(',')[0].trim();
+  function prunePendingViewers(room, participants = []) {
+    const ts = now();
+    const connected = new Set(participants.map(p => p.identity));
+    let pendingCount = 0;
+    for (const [identity, entry] of pendingViewers) {
+      if (entry.room !== room || ts >= entry.expiresAt || connected.has(identity)) {
+        pendingViewers.delete(identity);
+      } else {
+        pendingCount += 1;
+      }
     }
-    return req.socket?.remoteAddress || 'unknown';
+    return pendingCount;
+  }
+
+  function clientIp(req) {
+    const remote = req.socket?.remoteAddress || 'unknown';
+    // Só confia em X-Forwarded-For vindo de proxy local (Caddy/cloudflared na própria máquina)
+    // e usa o último endereço da cadeia, adicionado pelo proxy confiável.
+    if (isLoopback(remote)) {
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim()) {
+        const parts = xff.split(',').map(s => s.trim()).filter(Boolean);
+        if (parts.length) return parts[parts.length - 1];
+      }
+    }
+    return remote;
   }
 
   function checkRateLimit(req, bucketName) {
@@ -154,7 +204,7 @@ function createApp(options = {}) {
       list = await rooms.listParticipants(session.room);
     } catch {
       if (starting) return { active: true, hostLive: false, starting: true, participants: [] };
-      if (current === session) current = null;
+      if (current === session) clearCurrent();
       return { active: false };
     }
     const hostPresent = !session.hostLeft && list.some(p => p.identity === HOST_ID);
@@ -162,7 +212,7 @@ function createApp(options = {}) {
     const hostLive = hostPresent || anyBroadcaster;
     if (!hostLive && !starting) {
       await rooms.deleteRoom(session.room).catch(() => {});
-      if (current === session) current = null;
+      if (current === session) clearCurrent();
       return { active: false };
     }
     return { active: true, hostLive, starting, participants: list };
@@ -213,14 +263,15 @@ function createApp(options = {}) {
     return at.toJwt();
   }
 
-  function json(res, status, body, extraHeaders = {}) {
+  function json(res, status, body, extraHeaders = {}, headOnly = false) {
+    const payload = JSON.stringify(body);
     res.writeHead(status, {
       ...SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       ...extraHeaders,
     });
-    res.end(JSON.stringify(body));
+    res.end(headOnly ? undefined : payload);
   }
 
   function readBody(req) {
@@ -270,6 +321,7 @@ function createApp(options = {}) {
       departureTimeout: 20,
       metadata: JSON.stringify({ owner: roomOwner }),
     });
+    pendingViewers.clear();
     current = {
       room,
       hostSecret: crypto.randomBytes(16).toString('hex'),
@@ -291,7 +343,9 @@ function createApp(options = {}) {
 
   async function createViewerSession(room, name, hostLive, participants) {
     const list = participants ?? await rooms.listParticipants(room);
-    if (list.filter(p => p.identity !== HOST_ID).length >= maxViewers) {
+    const connectedViewers = list.filter(p => p.identity !== HOST_ID).length;
+    const pendingCount = prunePendingViewers(room, list);
+    if (connectedViewers + pendingCount >= maxViewers) {
       const err = new Error(`A sala está cheia (máximo de ${maxViewers} pessoas assistindo).`);
       err.status = 403;
       throw err;
@@ -299,6 +353,7 @@ function createApp(options = {}) {
     const displayName = sanitizeName(name, 'Alguém');
     const identity = `v-${crypto.randomBytes(6).toString('hex')}`;
     const jwt = await token(room, identity, displayName, { canPublish: false, canSubscribe: true, canPublishData: false });
+    pendingViewers.set(identity, { room, expiresAt: now() + pendingViewerTtlMs });
     return {
       role: 'viewer',
       room,
@@ -341,6 +396,7 @@ function createApp(options = {}) {
           Boolean(p.permission?.canPublish || p.tracks?.some(t => t.source === TrackSource.SCREEN_SHARE))
         );
         if (!hasHost && !hasBroadcaster) continue;
+        pendingViewers.clear();
         current = {
           room: r.name,
           hostSecret: null,
@@ -363,7 +419,8 @@ function createApp(options = {}) {
       if (!current) return { live: false, maxViewers, maxScreens };
       const state = await inspectSession(current);
       if (!state.active) return { live: false, maxViewers, maxScreens };
-      const viewers = state.participants.filter(p => p.identity !== HOST_ID).length;
+      const connectedViewers = state.participants.filter(p => p.identity !== HOST_ID).length;
+      const pendingCount = prunePendingViewers(current.room, state.participants);
       const broadcasters = state.participants
         .filter(p => isBroadcaster(p, current))
         .map(p => p.name || (p.identity === HOST_ID ? 'Anfitrião' : 'Alguém'));
@@ -372,12 +429,12 @@ function createApp(options = {}) {
         live: true,
         hostLive: state.hostLive,
         starting: state.starting,
-        viewers,
+        viewers: connectedViewers,
         maxViewers,
         screens,
         maxScreens,
         broadcasters,
-        full: viewers >= maxViewers,
+        full: connectedViewers + pendingCount >= maxViewers,
       };
     });
     json(res, 200, info);
@@ -437,7 +494,7 @@ function createApp(options = {}) {
         return { status: 200, body: { ok: true, keptAlive: true } };
       }
       await rooms.deleteRoom(current.room).catch(() => {});
-      current = null;
+      clearCurrent();
       return { status: 200, body: { ok: true, keptAlive: false } };
     });
     json(res, result.status, result.body);
@@ -448,27 +505,24 @@ function createApp(options = {}) {
     const body = await readBody(req);
     const room = String(body.room || '');
     if (maxScreens <= 1) return json(res, 403, { error: 'Nesta sala só quem criou a transmissão pode compartilhar a tela.' });
-    if (!current || room !== current.room || !checkViewerKey(room, body.identity, body.key)) {
-      return json(res, 403, { error: 'Não autorizado.' });
-    }
-    const run = shareQueue.then(async () => {
-      if (!current || current.room !== room) return [403, { error: 'Não autorizado.' }];
+    const [statusCode, result] = await serializeSession(async () => {
+      if (!current || room !== current.room || !checkViewerKey(room, body.identity, body.key)) {
+        return [403, { error: 'Não autorizado.' }];
+      }
       const list = await rooms.listParticipants(room);
       const me = list.find(p => p.identity === body.identity);
       if (!me) return [404, { error: 'Você não está mais na sala.' }];
       if (me.permission?.canPublish) {
-        if (me.identity === HOST_ID && current?.room === room) current.hostReshared = true;
+        if (me.identity === HOST_ID) current.hostReshared = true;
         return [200, { ok: true }];
       }
       if (list.filter(p => p.permission?.canPublish).length >= maxScreens) {
         return [409, { error: `Já tem ${maxScreens} telas no ar. Espere alguém parar de transmitir.` }];
       }
       await setCanPublish(room, me.identity, true);
-      if (me.identity === HOST_ID && current?.room === room) current.hostReshared = true;
+      if (me.identity === HOST_ID) current.hostReshared = true;
       return [200, { ok: true }];
     });
-    shareQueue = run.catch(() => {});
-    const [statusCode, result] = await run;
     json(res, statusCode, result);
   }
 
@@ -477,26 +531,40 @@ function createApp(options = {}) {
     const body = await readBody(req);
     const room = String(body.room || '');
     const identity = String(body.identity || '');
-    if (!current || room !== current.room || !checkViewerKey(room, identity, body.key)) {
-      return json(res, 403, { error: 'Não autorizado.' });
-    }
-    await setCanPublish(room, identity, false).catch(() => {});
-    await serializeSession(async () => {
+    const [statusCode, result] = await serializeSession(async () => {
+      if (!current || room !== current.room || !checkViewerKey(room, identity, body.key)) {
+        return [403, { error: 'Não autorizado.' }];
+      }
+      await setCanPublish(room, identity, false).catch(() => {});
       if (identity === HOST_ID && current?.room === room) current.hostReshared = false;
       await maybeCloseAbandonedRoom(room);
+      return [200, { ok: true }];
     });
-    json(res, 200, { ok: true });
+    json(res, statusCode, result);
   }
 
-  async function serveFile(res, file) {
+  async function serveFile(req, res, file, preStat = null) {
     try {
-      const data = await fs.promises.readFile(file);
-      // no-cache: o navegador (e o Cloudflare) sempre confere se há versão nova.
-      res.writeHead(200, {
+      const stat = preStat || await fs.promises.stat(file);
+      const etag = weakEtag(stat);
+      const commonHeaders = {
         ...SECURITY_HEADERS,
         'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
         'Cache-Control': 'no-cache',
-      });
+        ETag: etag,
+      };
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, commonHeaders);
+        res.end();
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { ...commonHeaders, 'Content-Length': String(stat.size) });
+        res.end();
+        return;
+      }
+      const data = await fs.promises.readFile(file);
+      res.writeHead(200, { ...commonHeaders, 'Content-Length': String(data.length) });
       res.end(data);
     } catch {
       res.writeHead(404, SECURITY_HEADERS).end('Não encontrado');
@@ -545,15 +613,18 @@ function createApp(options = {}) {
         if (!rl.allowed) return json(res, 429, { error: 'Muitas tentativas. Aguarde alguns segundos e tente novamente.' }, { 'Retry-After': String(rl.retryAfter) });
         return await postRoutes[pathname].handler(req, res);
       }
-      if (pathname === '/healthz') return json(res, 200, { ok: true, version: VERSION });
-      if (pathname === '/vendor/livekit-client.js') return await serveFile(res, LK_CLIENT);
+      if (pathname === '/healthz') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'Use GET.' });
+        return json(res, 200, { ok: true, version: VERSION }, {}, req.method === 'HEAD');
+      }
+      if (pathname === '/vendor/livekit-client.js') return await serveFile(req, res, LK_CLIENT);
       // A raiz (/), links antigos /assistir/<codigo> e qualquer outra rota abrem o app.
       const file = path.normalize(path.join(PUBLIC_DIR, pathname));
       if (file.startsWith(PUBLIC_DIR + path.sep)) {
         const stat = await fs.promises.stat(file).catch(() => null);
-        if (stat?.isFile()) return await serveFile(res, file);
+        if (stat?.isFile()) return await serveFile(req, res, file, stat);
       }
-      await serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
+      await serveFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
     } catch (err) {
       if (err.status) json(res, err.status, { error: err.message });
       else {
@@ -562,6 +633,10 @@ function createApp(options = {}) {
       }
     }
   });
+
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 65_000;
 
   server.on('upgrade', (req, socket, head) => {
     if (!isRtc(new URL(req.url, 'http://x').pathname)) {

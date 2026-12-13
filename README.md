@@ -291,7 +291,6 @@ O arquivo `.env` fica na pasta do projeto e **nunca** deve ir para o git (já es
 | `LIVEKIT_API_SECRET` | sim | Segredo do LiveKit, 32+ caracteres. Gere com `openssl rand -hex 32` |
 | `MAX_VIEWERS` | não | Máximo de espectadores (padrão 5) |
 | `MAX_SCREENS` | não | Máximo de telas no ar ao mesmo tempo, contando a de quem chegou primeiro (padrão 3). `1` = somente o anfitrião transmite |
-| `STATIC_WATCH_SLUG` | não | Apelido fixo do endereço para assistir (1 a 32 letras ou números); vazio mantém os links aleatórios. Quem tiver o endereço pode assistir quando houver transmissão |
 | `APP_PORT` | não | Porta interna do site (padrão 3077) |
 | `NODE_IP` | não | IP público fixo. Vazio = descobre sozinho ao iniciar |
 | `CADDY_HTTP_PORT` | não | Porta HTTP interna do Caddy (padrão 8780, não precisa abrir) |
@@ -403,7 +402,7 @@ O FastLive usa a rede do host. Se a 3077 ou a 8780 já estiverem ocupadas, mude 
 O site fica em `app/` (Node.js 20+, sem framework):
 
 - `app/server.js`: servidor HTTP, escolha automática de anfitrião/convidados, tokens do LiveKit, TURN do Cloudflare e o repasse de `/rtc`.
-- `app/public/`: a página (`index.html`, `app.js`, `style.css`), usando o [livekit-client](https://github.com/livekit/client-sdk-js).
+- `app/public/`: a página (`index.html`, `style.css` e módulos ES nativos em `js/`), usando o [livekit-client](https://github.com/livekit/client-sdk-js).
 
 Para rodar fora do Docker, suba um LiveKit local em modo de desenvolvimento e o site:
 

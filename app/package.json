@@ -1,13 +1,13 @@
 {
   "name": "fastlive",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "description": "Compartilhamento de tela simples, estilo 'Go Live' do Discord.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test server.test.js frontend.test.mjs"
   },
   "engines": { "node": ">=20" },
   "dependencies": {

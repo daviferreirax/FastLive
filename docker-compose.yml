@@ -1,10 +1,17 @@
 # FastLive: tudo roda em Docker. Para subir: docker compose up -d
 # Todos os serviços usam a rede do host (recomendado pelo LiveKit para vídeo).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   caddy:
     image: caddy:2
     restart: unless-stopped
     network_mode: host
+    logging: *default-logging
     environment:
       DOMAIN: ${DOMAIN:?defina DOMAIN no .env}
       APP_PORT: ${APP_PORT:-3077}
@@ -22,13 +29,29 @@ services:
     image: livekit/livekit-server:v1.13
     restart: unless-stopped
     network_mode: host
+    logging: *default-logging
     # Descobre o IP público da casa por HTTPS ao iniciar (o STUN padrão do LiveKit
     # pode falhar). Para fixar um IP, defina NODE_IP no .env.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        NODE_IP="$${NODE_IP:-$$(wget -qO- -T 10 https://api.ipify.org || wget -qO- -T 10 https://ifconfig.me/ip)}"
-        if [ -z "$$NODE_IP" ]; then echo "Não consegui descobrir o IP público"; sleep 10; exit 1; fi
+        is_valid_ip() {
+          printf '%s' "$$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$$|^[0-9A-Fa-f:]+$$'
+        }
+        if [ -z "$$NODE_IP" ]; then
+          for url in https://api.ipify.org https://ifconfig.me/ip; do
+            cand="$$(wget -qO- -T 10 "$$url" 2>/dev/null | tr -d ' \r\n')"
+            if is_valid_ip "$$cand"; then
+              NODE_IP="$$cand"
+              break
+            fi
+          done
+        fi
+        if ! is_valid_ip "$$NODE_IP"; then
+          echo "Não consegui descobrir um IP público válido"
+          sleep 10
+          exit 1
+        fi
         echo "IP público: $$NODE_IP"
         export NODE_IP
         exec /livekit-server --config /etc/livekit.yaml
@@ -43,6 +66,13 @@ services:
     image: fastlive-app
     restart: unless-stopped
     network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    logging: *default-logging
     environment:
       PORT: ${APP_PORT:-3077}
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
@@ -50,7 +80,6 @@ services:
       LIVEKIT_HTTP_URL: http://127.0.0.1:7880
       MAX_VIEWERS: ${MAX_VIEWERS:-5}
       MAX_SCREENS: ${MAX_SCREENS:-3}
-      STATIC_WATCH_SLUG: ${STATIC_WATCH_SLUG:-}
       CF_TURN_KEY_ID: ${CF_TURN_KEY_ID:-}
       CF_TURN_API_TOKEN: ${CF_TURN_API_TOKEN:-}
     depends_on:
@@ -62,6 +91,7 @@ services:
     image: lscr.io/linuxserver/duckdns:latest
     restart: unless-stopped
     profiles: [duckdns]
+    logging: *default-logging
     environment:
       SUBDOMAINS: ${DUCKDNS_SUBDOMAIN:-}
       TOKEN: ${DUCKDNS_TOKEN:-}
@@ -74,6 +104,7 @@ services:
     restart: unless-stopped
     profiles: [tunnel]
     network_mode: host
+    logging: *default-logging
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}

@@ -5,6 +5,20 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 
 ## [Não lançado]
 
+### Recursos e melhorias
+- Entrada unificada pela raiz do domínio sem senha, com criação de sala sob demanda (`POST /api/start`), consulta leve de lobby (`GET /api/status`) e nome opcional para o anfitrião.
+- Captura de áudio por janela do aplicativo (`windowAudio`) com áudio desmarcado por padrão e qualidade padrão em 1080p a 30 fps (H.264 com fallback VP8, camada única para favorecer aceleração por hardware).
+- Player aprimorado com estatísticas WebRTC sob demanda (`I`), lista de pessoas (`P`), atalhos de teclado com painel de ajuda (`?`), auto-ocultação de controles/cursor, troca de tela sem encerrar a sala, controles individuais de áudio na grade e Screen Wake Lock.
+- Continuidade da sala quando o anfitrião para a própria tela havendo outro convidado transmitindo (mantendo o anfitrião assistindo na mesma conexão).
+- Persistência local de nome, volume e qualidade preferida (`localStorage`).
+
+### Correções, segurança e infraestrutura
+- Fila unificada de mutações de sala no backend, timeout de 5 s no Cloudflare TURN fora da fila, reservas curtas contra explosão simultânea de entradas, reconciliação de sala ativa isolada por ambiente e encerramento gracioso (`SIGTERM`/`SIGINT`).
+- Rate limiting por IP resistente a spoofing de `X-Forwarded-For`, comparação em tempo constante de `hostSecret`, `ETag`/`304 Not Modified` para arquivos estáticos, CSP estrita e `Permissions-Policy`.
+- Modularização do frontend em ES Modules nativos (`public/js/`), separação de atualização de áudio do `render()` de DOM, liberação de `startAudio()` no anfitrião, `Promise.allSettled` no botão de ativar som e limpeza de timers/listeners/streams.
+- `HEALTHCHECK` no Dockerfile, rotação de logs e endurecimento do container `app` (`read_only`, `cap_drop: ALL`), validação de IP no entrypoint do LiveKit, `umask 077` e validação em `setup.sh`.
+- Suíte de testes automatizados (`npm test` com `node --test`) e workflow de CI no GitHub Actions.
+
 ## [1.1.0] - 2026-10-27
 
 ### Recursos
